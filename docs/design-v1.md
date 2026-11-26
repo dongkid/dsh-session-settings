@@ -112,9 +112,9 @@
 
 事实结论：静态安装的插件用不了 typert Remote（客户端 $mount 硬要求生成器产出的 strict codec，而生成器未发布），也用不了 host.call（动态包专属形参）。静态插件的正路是自建 HTTP 路由。
 
-- 宿主半 ctx.webServer.register({ kind: 'prefix', path: '/session-settings/api' })：只接受 POST，JSON 派发，方法名用 Object.hasOwn 严格查表。
-- 每个 handler 第一行做 fence：本插件自带一份 isTrustedApiRequest 实现（官方包不导出该 helper），信任列表取 ctx.webStartup.trustedHosts（0.2.1+；与 /api 网关同源；0.2.0 回退 ctx.webRuntime.trustedHosts），按请求现读。
-- 未过 fence -> 403；方法不存在 -> 404；非 POST -> 405；宿主能力缺失 -> 503（页面显示只读，而不是假装能写）。
+- 宿主半 ctx.webServer.register({ kind: 'prefix', path: '/session-settings/api', auth: 'required' })：由 DSH WebServer/Connection 在进入插件 handler 前验证 browser-session Peer；只接受 POST，JSON 派发，方法名用 Object.hasOwn 严格查表。浏览器 fetch 使用 credentials: 'same-origin'，自动携带 authentication-token 签发的 authority-bound Cookie；不接受匿名降级。
+- WebServer 认证缺失/凭据无效分别拒绝为 503/401；之后每个 handler 第一行仍执行本插件自己的 isTrustedApiRequest fence（官方包不导出该 helper），信任列表取 ctx.webStartup.trustedHosts（0.2.1+；与 /api 网关同源；0.2.0 回退 ctx.webRuntime.trustedHosts），按请求现读。
+- 未过 fence -> 403；方法不存在 -> 404；非 POST -> 405；宿主能力缺失 -> 503（页面显示只读，而不是假装能写）。401/503 的非 JSON WebServer 拒绝由页面映射成可读、只读错误态。
 - 所有注册包在 ctx.effect(() => ..., '说明') 里，保证卸载与 HMR 回收。
 - 客户端调用自家前缀不要硬写前导斜杠（反代子路径会丢前缀），需要一个自己的 hostRouteUrl 等价物。
 - 变更推送：第一版 = 写入后回读 + 页面重新聚焦时刷新；第二版再加一条 WebSocket（registerUpgrade，未过 fence 直接 destroy）做广播。

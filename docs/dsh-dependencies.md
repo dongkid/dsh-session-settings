@@ -14,7 +14,7 @@
 |---|---|---|---|
 | 1 | cordis 4.0.4 | `Service` / `ctx.effect` / `ctx.inject` / `ctx.get` / `ctx.provide` / `ctx.logger` / `ctx.loader.await` | **硬失败**，整个插件不激活 |
 | 2 | **dsh-storage-domain**（唯一被 import 的 DSH 包） | `import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'`；`ctx.inject(['storageDomain'])` → `storageDomain.open(spec)` | **降级**：退回内存存储并告警；值在重启后丢失（`backend: 'memory'`），桥接层对读写返回 503 |
-| 3 | dsh-host-webserver | `ctx.webServer.register({ kind: 'prefix', path: '/session-settings/api', handler })`，包在 `ctx.effect` 里 | **硬失败（页面侧）**：没有路由，浏览器读不到也写不了，页面进入只读 |
+| 3 | dsh-host-webserver + WebServer auth admission | `ctx.webServer.register({ kind: 'prefix', path: '/session-settings/api', auth: 'required', handler })`，包在 `ctx.effect` 里；`auth` 使用 DSH `webserver/authorize` 与 Connection Provider（默认由 `dsh-host-authentication-token` 验证 signed-entry Cookie） | 无认证 provider → WebServer 503；无效/缺失凭据 → 401。两者不进业务 handler，Client 显示认证错误并只读；绝不匿名降级 |
 | 4 | dsh-webStartup（0.2.1+，可选；0.2.0 对应 dsh-webRuntime） | `ctx.get('webStartup').trustedHosts`（每次请求重新读取；缺失时回退 `ctx.get('webRuntime').trustedHosts`） | **降级**：信任闸门退回"仅回环地址"规则——通过反向代理/局域网域名访问时页面报"信任校验未通过 (forbidden)" |
 | 5 | dsh-session-persistence（可选） | `ctx.get('sessionPersistence').list()`，用于把已不存在的会话的记录对账清掉 | **降级**：对账被禁用并告警；已删会话的残留记录不会被清理 |
 | 6 | profileContext（可选） | `ctx.get('profileContext')`，写进记录里的 `profile` 字段（诊断用） | **降级**：字段缺失 |

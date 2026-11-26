@@ -245,9 +245,16 @@ function createHarness(backend = backendFixture(), options = {}) {
     const body = init.body === undefined ? {} : JSON.parse(init.body)
     inFlight += 1
     load.maxInFlight = Math.max(load.maxInFlight, inFlight)
-    calls.push({ url, body, method: init.method, contentType: init.headers['content-type'] })
+    calls.push({ url, body, method: init.method, contentType: init.headers['content-type'], credentials: init.credentials })
     await new Promise((resolve) => setTimeout(resolve, 5))
-    const answer = handler(url, body)
+    let answer
+    if (options.authRequired === true && options.authenticationProviderAvailable === false) {
+      answer = { status: 503, body: null }
+    } else if (options.authRequired === true && (options.hasBrowserCookie !== true || init.credentials !== 'same-origin')) {
+      answer = { status: 401, body: null }
+    } else {
+      answer = handler(url, body)
+    }
     inFlight -= 1
     return { ok: answer.status < 400, status: answer.status, json: async () => answer.body }
   }
@@ -342,6 +349,28 @@ test('every bridge call is a prefixed JSON POST to one of the four protocol meth
   for (const method of methods) {
     assert.ok(['registrations.list', 'values.get', 'values.set', 'values.reset'].includes(method), method)
   }
+})
+
+test('authenticated browser requests send same-origin cookies; missing auth and provider show read-only errors', async () => {
+  const signedIn = createHarness(backendFixture(), { authRequired: true, hasBrowserCookie: true, authenticationProviderAvailable: true })
+  await signedIn.service.refresh(SESSION)
+  assert.ok(signedIn.calls.length >= 2)
+  assert.ok(signedIn.calls.every(call => call.credentials === 'same-origin'), 'API fetches must include the first-party Token Cookie')
+  await signedIn.service.setValue('demo.plugin', 'label', SESSION, 'signed-in write')
+  assert.equal(signedIn.backend.values.resolved['demo.plugin'].label, 'signed-in write')
+
+  const noCookie = createHarness(backendFixture(), { authRequired: true, hasBrowserCookie: false, authenticationProviderAvailable: true })
+  await noCookie.service.refresh(SESSION)
+  const unauthenticatedPage = noCookie.render()
+  assert.ok(unauthenticatedPage.text.includes('登录凭据缺失或已过期'), unauthenticatedPage.text)
+  assert.equal(unauthenticatedPage.find('input').length, 0, 'unknown values remain non-editable after 401')
+  assert.equal(unauthenticatedPage.find('select').length, 0)
+
+  const noProvider = createHarness(backendFixture(), { authRequired: true, hasBrowserCookie: true, authenticationProviderAvailable: false })
+  await noProvider.service.refresh(SESSION)
+  const unavailablePage = noProvider.render()
+  assert.ok(unavailablePage.text.includes('宿主认证服务当前不可用'), unavailablePage.text)
+  assert.equal(unavailablePage.find('input').length, 0, 'missing auth provider remains read-only after 503')
 })
 
 test('reads are cached and only a forced refresh refetches them', async () => {

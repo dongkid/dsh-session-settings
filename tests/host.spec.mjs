@@ -56,6 +56,9 @@ function createFakeFacility(table) {
 function createHost(services = {}) {
   const all = {
     logger: silentLogger,
+    // A valid credential provider is the default in ordinary route tests;
+    // auth-specific tests can remove it or reject requests explicitly.
+    webAdmission: () => ({ kind: 'allow', peer: { id: 'test-peer' } }),
     // DSH 0.2.1 composes webStartup; webRuntime is the 0.2.0 fallback that the
     // fallback test installs explicitly.
     webStartup: { trustedHosts: [] },
@@ -138,8 +141,24 @@ async function callRoute(host, options = {}) {
     writeHead(status) { this.statusCode = status; this.headersSent = true },
     end(value) { this.body = value },
   }
+  const policy = typeof route.auth === 'function' ? route.auth({ headers: request.headers, method: request.method, url: request.url }) : (route.auth ?? 'required')
+  if (policy === 'required') {
+    const admission = typeof host.services.webAdmission === 'function' ? host.services.webAdmission(request) : undefined
+    if (admission?.kind !== 'allow' || admission.peer === undefined) {
+      const status = admission?.kind === 'deny' ? admission.status : 503
+      response.writeHead(status)
+      response.end(status === 401 ? 'unauthorized' : status === 403 ? 'forbidden' : 'authentication unavailable')
+      return { status, json: null, body: response.body }
+    }
+  } else if (policy === 'deny') {
+    response.writeHead(403)
+    response.end('forbidden')
+    return { status: 403, json: null, body: response.body }
+  }
   await route.handler(request, response)
-  return { status: response.statusCode, json: response.body === '' ? null : JSON.parse(response.body) }
+  let json = null
+  try { if (response.body !== '') json = JSON.parse(response.body) } catch {}
+  return { status: response.statusCode, json, body: response.body }
 }
 
 /** The registration every host test mounts. */
@@ -178,6 +197,47 @@ test('apply provides the protocol service surface', async () => {
   assert.equal(host.routes.length, 1)
   assert.equal(host.routes[0].kind, 'prefix')
   assert.equal(host.routes[0].path, API_PREFIX)
+  assert.equal(host.routes[0].auth, 'required', 'browser API reads and writes need a live authenticated Peer')
+})
+
+test('the bridge requires an authenticated Peer and distinguishes missing auth from no credentials', async () => {
+  const unavailableHost = await bootHost({ services: { webAdmission: undefined } })
+  assert.equal(unavailableHost.host.routes[0].auth, 'required')
+  const unavailable = await callRoute(unavailableHost.host, { url: API_PREFIX + '/registrations.list', body: {} })
+  assert.equal(unavailable.status, 503)
+  assert.equal(unavailable.body, 'authentication unavailable')
+
+  const authenticatedHost = await bootHost({
+    services: {
+      webAdmission: request => request.headers.cookie === 'dsh-session=valid'
+        ? { kind: 'allow', peer: { id: 'browser-peer' } }
+        : { kind: 'deny', status: 401 },
+    },
+  })
+  authenticatedHost.service.register(sampleRegistration())
+  const anonymous = await callRoute(authenticatedHost.host, {
+    url: API_PREFIX + '/registrations.list', body: {}, headers: { host: '127.0.0.1:3080' },
+  })
+  assert.equal(anonymous.status, 401)
+  assert.equal(anonymous.body, 'unauthorized')
+  const signedIn = await callRoute(authenticatedHost.host, {
+    url: API_PREFIX + '/registrations.list', body: {},
+    headers: { host: '127.0.0.1:3080', cookie: 'dsh-session=valid' },
+  })
+  assert.equal(signedIn.status, 200)
+  assert.equal(signedIn.json.ok, true)
+  const rejectedWrite = await callRoute(authenticatedHost.host, {
+    url: API_PREFIX + '/values.set', body: { sessionId: 's1', pluginId: 'example.plugin', itemKey: 'enabled', value: true },
+    headers: { host: '127.0.0.1:3080' },
+  })
+  assert.equal(rejectedWrite.status, 401)
+  assert.deepEqual(authenticatedHost.service.snapshot('s1').overrides, {}, 'unauthenticated writes never reach the service')
+  const acceptedWrite = await callRoute(authenticatedHost.host, {
+    url: API_PREFIX + '/values.set', body: { sessionId: 's1', pluginId: 'example.plugin', itemKey: 'enabled', value: true },
+    headers: { host: '127.0.0.1:3080', cookie: 'dsh-session=valid' },
+  })
+  assert.equal(acceptedWrite.status, 200)
+  assert.equal(authenticatedHost.service.getItem('example.plugin', 'enabled', 's1'), true)
 })
 
 test('the fence reads trusted hosts from webStartup (0.2.1)', async () => {
