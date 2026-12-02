@@ -117,6 +117,13 @@
     getResolved(pluginId, sessionId): Promise<Record<string, unknown>>
     subscribe(listener): () => void
 
+组件拿到的 props 不在本文件描述，**源码就是契约**：
+- 字段集合：`lib/client.js` 的 `ItemRow`，搜 `h(Renderer, {`（13 个字段，setValue/reset 已内部 catch）；
+- 不可表达的值如何降级为只读：同文件 `builtinRepresentable` 与 `DefaultControl`；
+- 内置控件各自的行为（何时提交、怎么校验）：同文件 `TextControl` / `NumberControl` /
+  `SelectControl` / `StringListControl` / `SwitchControl`；
+- 真实消费样例：`dsh-extra-workspaces/lib/client.js` 里调用 `registerRenderer(...)` 的那几行。
+
 ## 5. 存储记录（宿主半，官方 storageDomain）
 
 - 域：session_settings，version 1，layout per-record，invalidRecords backup-and-skip，表 sessions，key = sessionId。
