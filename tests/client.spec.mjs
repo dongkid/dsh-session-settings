@@ -325,6 +325,29 @@ test('the tab type and both keyed seats keep the T1 identity', () => {
   assert.deepEqual(keys.sort(), ['sidebar.right.pane.tab.title:session-settings', 'sidebar.right.pane.tab:session-settings'])
 })
 
+test('the guide entry carries a glyph the host can draw at any size', () => {
+  const harness = createHarness()
+  const entry = harness.tabDefinitions[0].guide[0]
+  // A guide page that draws only the entry's own icon leaves the card's slot
+  // empty when none is declared, so the glyph is part of the card.
+  assert.equal(typeof entry.icon, 'function')
+  const card = mount(ReactStub.createElement(entry.icon, { size: 16 }))
+  const [svg] = card.find('svg')
+  assert.ok(svg, 'the glyph renders an svg')
+  assert.equal(svg.props.width, 16)
+  assert.equal(svg.props.height, 16)
+  assert.equal(svg.props.viewBox, '0 0 16 16')
+  assert.equal(svg.props['aria-hidden'], 'true')
+  assert.equal(card.find('circle').length, 2)
+  // Ink and size come from the caller: the shipped guide asks for 26 beside a
+  // description and 22 on a bare title, the start-page card for 16.
+  const big = mount(ReactStub.createElement(entry.icon, { size: 26, className: 'ink' }))
+  assert.equal(big.find('svg')[0].props.width, 26)
+  assert.equal(big.find('svg')[0].props.className, 'ink')
+  const bare = mount(ReactStub.createElement(entry.icon))
+  assert.equal(bare.find('svg')[0].props.width, 16)
+})
+
 test('the service offers the three contract members plus the page reads', () => {
   const harness = createHarness()
   assert.equal(typeof harness.service.registerRenderer, 'function')
