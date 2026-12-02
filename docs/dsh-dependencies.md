@@ -3,7 +3,7 @@
 这份文档只服务一件事：**DSH 升级时，能快速判断这个插件会不会坏、坏在哪、要改哪一行。**
 它是"基础设施"插件：既自己依赖 DSH，也给别的插件提供契约，所以两类都要对照。
 
-- 对照基线（本文档写就时实测通过的版本）：**@deepseek-ai/dsh 0.2.1-rc.2**，安装路径 `C:\Users\dongkid\AppData\Roaming\npm\node_modules\@deepseek-ai\dsh`。
+- 对照基线：**@deepseek-ai/dsh 0.2.3-alpha.2**（安装路径 `C:\Users\dongkid\AppData\Roaming\npm\node_modules\@deepseek-ai\dsh`，源码 checkout 停在 tag `dsh-v0.2.3-alpha.2`）。此前基线是 0.2.1-rc.2；两版之间本插件用到的契约均未变，差异见 §5。
 - 插件的定位：**增量插件 + 契约提供者**。不修改 DSH 的任何文件，但会在宿主里注册服务、路由、存储域、侧边栏标签与插槽席位。
 
 ## 一、依赖的 DSH 能力
@@ -14,8 +14,8 @@
 |---|---|---|---|
 | 1 | cordis 4.0.4 | `Service` / `ctx.effect` / `ctx.inject` / `ctx.get` / `ctx.provide` / `ctx.logger` / `ctx.loader.await` | **硬失败**，整个插件不激活 |
 | 2 | **dsh-storage-domain**（唯一被 import 的 DSH 包） | `import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'`；`ctx.inject(['storageDomain'])` → `storageDomain.open(spec)` | **降级**：退回内存存储并告警；值在重启后丢失（`backend: 'memory'`），桥接层对读写返回 503 |
-| 3 | dsh-host-webserver + WebServer auth admission | `ctx.webServer.register({ kind: 'prefix', path: '/session-settings/api', auth: 'required', handler })`，包在 `ctx.effect` 里；`auth` 使用 DSH `webserver/authorize` 与 Connection Provider（默认由 `dsh-host-authentication-token` 验证 signed-entry Cookie） | 无认证 provider → WebServer 503；无效/缺失凭据 → 401。两者不进业务 handler，Client 显示认证错误并只读；绝不匿名降级 |
-| 4 | dsh-webStartup（0.2.1+，可选；0.2.0 对应 dsh-webRuntime） | `ctx.get('webStartup').trustedHosts`（每次请求重新读取；缺失时回退 `ctx.get('webRuntime').trustedHosts`） | **降级**：信任闸门退回"仅回环地址"规则——通过反向代理/局域网域名访问时页面报"信任校验未通过 (forbidden)" |
+| 3 | dsh-host-webserver + WebServer auth admission | `ctx.webServer.register({ kind: 'prefix', path: '/session-settings/api', auth: 'required', handler })`，包在 `ctx.effect` 里；`auth` 使用 DSH `webserver/authorize` 与 Connection Provider（默认由 `dsh-host-authentication-token` 验证 signed-entry Cookie） | 无认证 provider → WebServer 503；无效/缺失凭据 → 401。两者不进业务 handler，Client 显示认证错误（`unauthorized` / `authentication-unavailable`）并只读；**不降级、不匿名**。非浏览器调用者怎么进：见 §4.1 |
+| 4 | dsh-webStartup（0.2.1+，可选；0.2.0 对应 dsh-webRuntime）+ WebServer 的监听事实 | `ctx.get('webStartup').trustedHosts`（每次请求重新读取；缺失时回退 `ctx.get('webRuntime').trustedHosts`）；另读 `ctx.webServer.host` 与 `.protocol` 供信任闸门使用 | **降级**：信任列表读不到时只剩"回环 + 监听地址"；通过这三者之外的域名访问时页面报"信任校验未通过 (forbidden)" |
 | 5 | dsh-session-persistence（可选） | `ctx.get('sessionPersistence').list()`，用于把已不存在的会话的记录对账清掉 | **降级**：对账被禁用并告警；已删会话的残留记录不会被清理 |
 | 6 | profileContext（可选） | `ctx.get('profileContext')`，写进记录里的 `profile` 字段（诊断用） | **降级**：字段缺失 |
 
@@ -33,13 +33,17 @@
 
 | 契约 | 形式 | 由谁消费 |
 |---|---|---|
-| 宿主服务 `ctx.sessionSettings` | `register(registration)` / `listRegistrations()` / `get(pluginId, sessionId)` / `getItem(pluginId, itemKey, sessionId)`（同步） / `set(...)` / `reset(...)` / `resetSession(sessionId)` / `subscribe(listener)` | 任何想加会话级选项的插件（当前：`dsh-extra-workspaces`） |
-| 浏览器服务 `sessionSettings` | `registerRenderer(pluginId, itemKey, Component)` / `getResolved(...)` / `subscribe(...)` / `listRegistrations()` / `setValue(...)` / `reset(...)` / `refresh(...)` | 同上（浏览器半边） |
+| 宿主服务 `ctx.sessionSettings` | `register(registration)` / `listRegistrations()` / `get(pluginId, sessionId)` / `getItem(pluginId, itemKey, sessionId)`（同步） / `set(...)` / `reset(...)` / `resetSession(sessionId)` / `dropUnregistered(...)` / `subscribe(listener)` | 任何想加会话级选项的插件。当前 5 家：`dsh-extra-workspaces`、`@local/dsh-jev-gate`、`dsh-unrestricted`、`@local/dsh-world-switch`、`dsh-prompt-history` |
+| 浏览器服务 `sessionSettings` | 协议承诺三个：`registerRenderer(pluginId, itemKey, Component)` / `getResolved(...)` / `subscribe(...)`；实现另有 `listRegistrations` / `setValue` / `reset` / `refresh`（不承诺兼容） | 外部只用 `registerRenderer`：extra-workspaces / jev-gate / unrestricted / world-switch-web 四家各接一个自定义控件；其余成员目前只有本插件页面在用 |
 | HTTP 协议 v1 | `POST /session-settings/api/{registrations.list, values.get, values.set, values.reset}`，信封 `{ok, value}` / `{ok:false, error:{code,message}}` | 本插件的浏览器半边；见 `docs/protocol-v1.md` |
 | 值形状 | 声明项必须给 `default`（任意 JSON）；**写入接受任意 JSON 值** | 消费方可以借此在一个声明的 `stringList` 项里存对象数组（`dsh-extra-workspaces` 就是这么做的） |
 | 存储域 | `session_settings` v1，每记录一条，键 = sessionId，落盘 `<DSH_HOME>/storages/session_settings/sessions/<sessionId>.json` | 本插件自有；删除对账只按 `sessionPersistence.list()` 差集 |
 
 五种声明控件类型：`switch` / `text` / `number` / `select` / `stringList`（列表见 `lib/resolve.js` 的 `ITEM_TYPES`）。
+
+| 契约 | 形式 | 由谁消费 |
+|---|---|---|
+| 残留值（v1.2） | 快照多带 `unregistered: { pluginId: string[] }`；HTTP 侧多一个方法 `values.drop`；宿主服务多一个 `dropUnregistered(...)` | 目前只有本插件页面用（显示 + 清除） |
 
 ## 三、对 DSH 做出的变更
 
@@ -60,23 +64,49 @@
 1. **窄面板排版**：`rowMain` 加 `flexWrap`、`rowText` 给最小宽度、`rowControl` 改为可收缩。原因：第一个"很宽"的自定义控件（`dsh-extra-workspaces` 的列表）暴露了旧布局会把说明文字压成一字一行的缺陷。
 2. **不破坏不可表达的值**：新增 `builtinRepresentable(item, value)`。当某个声明项当前存的值不是它声明类型的内置控件能表达的形式（例如 `stringList` 里存的是对象数组）时，内置控件只读、条目/整组的"恢复默认"一并禁用，避免把值 stringify 成 `[object Object]` 或直接清掉。**会话级"全部恢复默认"仍保持可用**（它是显式、两步确认的整会话重置，也是值卡死时唯一的恢复出口），`lib/client.js` 里对此有注释说明。
 3. **2026-10-24：信任列表改读 `webStartup`**。DSH 0.2.1 删除了 `webRuntime` 服务，`--trusted-host` 的 authority 改由 `ctx.webStartup.trustedHosts` 携带（与 connection 行同源）。本插件改为优先读 `webStartup`、缺失时回退 `webRuntime`，因此通过反向代理/域名访问会话设置不再报 403。宿主半代码变更后需要重启 DSH（或由 Plugin Manager 触发重新组合）才生效。
+4. **2026-12-02（0.2.0）：后台刷新不再打回加载态**。`loadValues` 在已有快照时改为静默重读：保留屏幕上的值，只置 `refreshing`；失败只出一条 `refresh-failed` 提示，不把页面变成占位。`focus` 与 `visibilitychange` 的重复触发在触发器侧合并（300ms），`registrations.list` 的并发强制刷新也改为复用在途请求。刷新走写队列，避免读越过写。
+5. **2026-12-02（0.2.0）：下拉框如实显示未知值**。存的值不在 `options` 里时，插入一个禁用的 `当前值：X（不在选项中）` 占位并选中它，而不是回落到第一项（那是界面在撒谎）。
+6. **2026-12-02（0.2.0）：残留值可见可清**。见 §2「残留值」一行与协议 v1.2。页面底部新增区块，按插件一行、两步确认；**只要一个插件都没注册就不显示该区块**（那种状态意味着宿主没启动好，不能在那里提供删数据的按钮）。
+7. **2026-12-02（0.2.0）：信任闸门与官方对齐**。补上「监听地址字面量」接受分支（读 `ctx.webServer.host`）、Origin 改为按完整 `host:port` 比较并只认 http(s)，保留 `dsh-app://app` 这一条桌面壳豁免。取舍说明：仍然不是认证，只是把「谁可以到达这条路由」判得与官方一致，认证照旧由 `auth: 'required'` 承担。
 
 ## 四、升级 DSH 后要跑的核对清单
 
-1. `node --test "tests/**/*.spec.mjs"`（当前 105 例；注意 Node 24 下 `node --test tests/` 会把目录当模块解析而失败）。
-2. 活体确认桥接可用（需要 DSH 在跑）：
+1. `node --test "tests/**/*.spec.mjs"`（当前 121 例；注意 Node 24 下 `node --test tests/` 会把目录当模块解析而失败）。
+2. 活体确认桥接可用（需要 DSH 在跑）。**注意**：裸 `Invoke-RestMethod` 现在会得到 401——这条路由要求登录凭据，请用 §4.1 的方式：
    ```powershell
-   (Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:3080/session-settings/api/registrations.list' -Body '{}' -ContentType 'application/json') | ConvertTo-Json -Depth 6
+   node scripts/api-probe.mjs 'http://127.0.0.1:3080/?token=<启动链接里的 token>'
+   node scripts/api-probe.mjs '<同一条链接>' --method values.get --body '{"sessionId":"session-..."}'
    ```
-   期望 `ok: true`；再对某个真实会话调 `values.get`，期望 `resolved` 里能看到消费方注册的项。
+   期望 `ok: true`；`values.get` 的 `resolved` 里能看到消费方注册的项，`unregistered` 里能看到没有注册项覆盖的残留。
 3. 界面里打开右侧栏的"会话设置"：应能渲染消费方注册的项；若显示"这类内容还没有可用的查看方式"，先 **Ctrl+Shift+R** 硬刷新（客户端模块换版本号后普通刷新可能拿旧清单）。
 4. 逐行对照第一节：`storageDomain.open` 的域规格 API、`webServer.register` 的 `kind`/`path` 语义、`webStartup.trustedHosts`（0.2.0 回退 `webRuntime.trustedHosts`）、`sessionPersistence.list()`、`sidebarRightTabs.register` 的字段（尤其 `title` 是**函数**、`guide[].order` 必填）、两条 slot 名与 key 规则。
 5. 消费方回归：`dsh-extra-workspaces` 的注册项能出现、能写、能在重启后读回。
+
+### 4.1 非浏览器调用者怎么进（鉴权与脚本）
+
+接口要登录凭据，这是 DSH 官方对插件路由的默认值（`auth` 缺省即 `required`），不是本插件加的。凭据是
+`dsh-auth-*` Cookie：`dsh web` 启动时会打印一条 `http://127.0.0.1:3080/?token=...` 的入口链接，用这条链接
+换一次 Cookie 即可（`GET` → 303 + `set-cookie`），默认 30 天、跨重启仍然有效（签名密钥在
+`<DSH_HOME>/.credentials.yaml`；**不要读它、也不要自己签 Cookie**，那等于伪造凭据）。
+
+    node scripts/api-probe.mjs 'http://127.0.0.1:3080/?token=<token>'
+    node scripts/api-probe.mjs '<同一条链接>' --method values.get --body '{"sessionId":"session-..."}'
+
+token 只在启动那一刻打印一次，没记下来就重启一次 DSH。换 host 或端口访问会 401/403（Cookie 绑定 authority）。
+
+为什么不为了省这一步改成免登录：这条路由是唯一能改写**所有插件行为**的写入口。改成 `auth: 'anonymous'` 只靠
+信任闸门，等于「本机任何进程、同机其他账户、以及 `--trusted-host` 那个域名的对端，只要能连上就能改」。官方对
+同类端点（`/connect`、`/pairing/*`）用的是 anonymous + 高熵一次性凭据 + 人工批准，而不是只留闸门。
+
 
 ## 五、已知脆弱点（升级时优先看）
 
 1. **两处字符串契约**：宿主服务名 `sessionSettings`、浏览器服务名 `sessionSettings`，以及 slot 名 `sidebar.right.pane.tab` / `.title`——官方改名不会有编译期报错，只会静默失效。
 2. **`ITEM_TYPES` 是写死的五种**：官方若新增控件类型，需要在这里补并补渲染分支。
 3. **值的宽容性是有意的**：值可以是任意 JSON，靠消费方自己保证形状；页面端靠 `builtinRepresentable` 兜底，不假设声明类型能表达当前值。
-4. **信任闸门不是认证**：它只按 Host/Origin/Sec-Fetch-Site 判断，部署到非回环地址时要配置 `webStartup.trustedHosts`（0.2.0 为 `webRuntime.trustedHosts`）；信任列表若读不到，页面会显示"信任校验未通过 (forbidden)"。
-5. **对账依赖 `sessionPersistence.list()`**：会话被归档仍会保留记录（这是有意的），只有真正不在列表里的记录才会被清。
+4. **信任闸门不是认证**：它只按 Host/Origin/Sec-Fetch-Site 判断。0.2.0 起与官方 `isTrustedApiRequest` 等价（回环 / 监听地址 / `trustedHosts` 三者之一，Origin 按完整 `host:port`），只多认 `dsh-app://app`。部署到既非回环、也没 `--trusted-host` 的地址时，页面会显示"信任校验未通过 (forbidden)"。
+5. **对账依赖 `sessionPersistence.list()`**：会话被归档仍会保留记录（这是有意的），只有真正不在列表里的记录才会被清。**已知缺口**：没有"待删比例异常"保护——若持久化后端切换（如换 `session-persistence-sqlite`）导致 list 只返回新后端的会话，旧记录会被整批判为 stale 而删除。切换后端前请先备份 `storages/session_settings/`。
+6. **单独热重载本插件会丢注册表**：DSH 的 HMR 只重载被改动的插件（配置为 `root: []`，不监视插件源码；但浏览器半的 `lib/client.js` 会被 client-hmr 每 0.5s 比对一次并触发页面模块重载）。宿主半一旦重新 apply，消费方的 `register()` 不会重跑，页面变成"当前没有插件注册会话设置"，重启 DSH 才恢复。开发时不要边跑边改这个目录，或者改完立刻重启。
+7. **会话级设置会随会话 id 走**：resume 延续；fork 产生新 id 所以**不**延续；Web 的"新建会话"会复用同一个空白会话 id（`ui-workspace` 的 blank 复用），所以**在空白会话里改过的值会被下一个新会话继承**——这条容易被感知成"有时带过来有时不带"，属于 DSH 产品语义，不是本插件的 bug。
+8. **卸载时不排空写链**：`store.close()` 只停重试定时器并关域，不 await 在飞的写任务。域自身 close 会 drain，数据不丢，但在飞写入可能在日志里留下 close 之后的失败记录。
+9. **devDependencies 落后于运行时**：钉的是 cordis 4.0.4 / storage-domain 0.2.0-rc.2，而 0.2.3-alpha.2 跑的是 cordis 4.2.0-alpha.1 / storage-domain 0.2.3-alpha.2。单测因此没有覆盖真实契约，升级 DSH 时这些用例的"绿"不代表运行时没问题。

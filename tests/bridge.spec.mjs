@@ -1,5 +1,5 @@
 /**
- * Bridge tests: the fence, the four method names, the status/error codes of
+ * Bridge tests: the fence, the five method names, the status/error codes of
  * protocol 1 and 6, and the anti-drift check that the dispatch table still
  * matches the frozen protocol document.
  */
@@ -30,6 +30,10 @@ function createStubService() {
     snapshot(sessionId) { return { sessionId, overrides: {}, resolved: { 'example.plugin': { enabled: false } } } },
     async set(...args) { calls.push(['set', ...args]) },
     async reset(...args) { calls.push(['reset', ...args]) },
+    async dropUnregistered(...args) {
+      calls.push(['dropUnregistered', ...args])
+      return { ...this.snapshot(args[1]), dropped: 2 }
+    },
   }
 }
 
@@ -77,6 +81,7 @@ function makeBridge(options = {}) {
     service: options.service ?? createStubService(),
     storageStatus: options.storageStatus ?? (() => ({ durable: true, backend: 'storageDomain', reason: null })),
     trustedHosts: options.trustedHosts ?? (() => []),
+    listener: options.listener ?? (() => ({})),
     onActivity: options.onActivity,
   })
 }
@@ -84,7 +89,7 @@ function makeBridge(options = {}) {
 test('the dispatch table is exactly the protocol method table', () => {
   const document = readFileSync(new URL('../docs/protocol-v1.md', import.meta.url), 'utf8')
   const declared = [...document.matchAll(/^### 2\.\d+ (\S+)$/gm)].map(match => match[1])
-  assert.equal(declared.length, 4, 'protocol-v1.md must declare exactly four methods')
+  assert.equal(declared.length, 5, 'protocol-v1.md must declare four v1 methods plus values.drop (v1.2)')
   assert.deepEqual(declared, [...METHOD_NAMES])
   const bridge = makeBridge()
   assert.deepEqual(Object.keys(bridge.methods), [...METHOD_NAMES])
@@ -118,7 +123,14 @@ test('the fence rejects requests that are not ours', async () => {
     { name: 'trusted host', headers: { host: 'harness.internal' }, status: 200 },
     // A port-less trustedHosts entry authorizes every port (official rule).
     { name: 'trusted port-less entry, any port', headers: { host: 'harness.internal:9999' }, status: 200 },
-    { name: 'same-hostname origin', headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:9' }, status: 200 },
+    // v1.2 follows the official rule exactly: the Origin must name this very
+    // authority, port included, so another port on the same hostname is foreign.
+    { name: 'origin on another port', headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:9' }, status: 403 },
+    { name: 'same authority origin', headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' }, status: 200 },
+    // A scheme default port is normalized away on both sides.
+    { name: 'https origin, default port elided', headers: { host: 'harness.internal', origin: 'https://harness.internal' }, status: 200 },
+    // Only http(s) can name this listener; other schemes are not matched by host.
+    { name: 'file origin', headers: { host: '127.0.0.1:3080', origin: 'file://127.0.0.1/x' }, status: 403 },
     { name: 'desktop shell origin', headers: { host: '127.0.0.1:3080', origin: 'dsh-app://app' }, status: 200 },
   ]
   for (const entry of cases) {
@@ -128,6 +140,20 @@ test('the fence rejects requests that are not ours', async () => {
     assert.equal(result.status, entry.status, entry.name + ' -> ' + JSON.stringify(result.json))
     if (entry.status === 403) assert.equal(result.json.error.code, 'forbidden')
   }
+})
+
+test('the fence accepts the listener bind address, and only that one', async () => {
+  const url = API_PREFIX + '/registrations.list'
+  const bound = makeBridge({ listener: () => ({ host: '192.168.1.5', protocol: 'http:' }) })
+  const own = await call(bound.handle, { headers: { host: '192.168.1.5:3080' }, url, body: {} })
+  assert.equal(own.status, 200, 'the bind literal is accepted on any port, like the official fence')
+  const neighbour = await call(bound.handle, { headers: { host: '192.168.1.6:3080' }, url, body: {} })
+  assert.equal(neighbour.status, 403, 'a different interface literal is still foreign')
+  const unbound = await call(makeBridge().handle, { headers: { host: '192.168.1.5:3080' }, url, body: {} })
+  assert.equal(unbound.status, 403, 'without a bind address reported, nothing extra is accepted')
+  const https = makeBridge({ listener: () => ({ host: '192.168.1.5', protocol: 'https:' }) })
+  const elided = await call(https.handle, { headers: { host: '192.168.1.5', origin: 'https://192.168.1.5' }, url, body: {} })
+  assert.equal(elided.status, 200, 'https with the default port elided still matches')
 })
 
 test('non-POST is 405 and the body is never dispatched', async () => {
@@ -257,4 +283,36 @@ test('the activity hook runs after the fence and before dispatch', async () => {
   await call(bridge.handle, { method: 'GET', body: undefined })
   await call(bridge.handle, { headers: { host: 'evil.com' } })
   assert.deepEqual(order, ['activity', 'dispatch'])
+})
+
+test('values.drop forwards its three optional fields and reports what it removed', async () => {
+  const service = createStubService()
+  const bridge = makeBridge({ service })
+  const whole = await call(bridge.handle, { url: API_PREFIX + '/values.drop', body: { sessionId: 's1' } })
+  assert.equal(whole.status, 200)
+  assert.deepEqual(service.calls.at(-1), ['dropUnregistered', undefined, 's1', undefined])
+  assert.equal(whole.json.value.dropped, 2)
+
+  const perPlugin = await call(bridge.handle, { url: API_PREFIX + '/values.drop', body: { sessionId: 's1', pluginId: 'ghost.plugin' } })
+  assert.equal(perPlugin.status, 200)
+  assert.deepEqual(service.calls.at(-1), ['dropUnregistered', 'ghost.plugin', 's1', undefined])
+
+  const one = await call(bridge.handle, { url: API_PREFIX + '/values.drop', body: { sessionId: 's1', pluginId: 'ghost.plugin', itemKey: 'left' } })
+  assert.equal(one.status, 200)
+  assert.deepEqual(service.calls.at(-1), ['dropUnregistered', 'ghost.plugin', 's1', 'left'])
+})
+
+test('values.drop needs durable storage and needs a pluginId before an itemKey', async () => {
+  const degraded = makeBridge({ storageStatus: () => ({ durable: false, backend: 'memory', reason: 'no domain' }) })
+  const refused = await call(degraded.handle, { url: API_PREFIX + '/values.drop', body: { sessionId: 's1' } })
+  assert.equal(refused.status, 503)
+  assert.equal(refused.json.error.code, 'storage-unavailable')
+
+  const bridge = makeBridge()
+  const orphanKey = await call(bridge.handle, { url: API_PREFIX + '/values.drop', body: { sessionId: 's1', itemKey: 'left' } })
+  assert.equal(orphanKey.status, 400)
+  assert.equal(orphanKey.json.error.code, 'bad-request')
+
+  const noSession = await call(bridge.handle, { url: API_PREFIX + '/values.drop', body: {} })
+  assert.equal(noSession.status, 400)
 })

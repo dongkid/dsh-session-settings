@@ -191,7 +191,7 @@ async function bootHost(options = {}) {
 
 test('apply provides the protocol service surface', async () => {
   const { service, host } = await bootHost()
-  for (const method of ['register', 'listRegistrations', 'get', 'getItem', 'set', 'reset', 'resetSession', 'subscribe']) {
+  for (const method of ['register', 'listRegistrations', 'get', 'getItem', 'set', 'reset', 'resetSession', 'dropUnregistered', 'subscribe']) {
     assert.equal(typeof service[method], 'function', method + ' must exist')
   }
   assert.equal(host.routes.length, 1)
@@ -713,4 +713,65 @@ test('reconciliation is never driven by session/disposed and stays low frequency
   for (let index = 0; index < 5; index += 1) await callRoute(host, { url: API_PREFIX + '/values.get', body: { sessionId: 's1' } })
   assert.equal(listCalls, afterStartup, 'a burst of requests must not re-reconcile')
   assert.ok(RECONCILE_INTERVAL_MS >= 60 * 1000, 'reconciliation is a low-frequency pass')
+})
+
+test('a snapshot names what no registration covers, and only that can be dropped', async () => {
+  const { service, table } = await bootHost()
+  const dispose = service.register(sampleRegistration())
+  await service.set('example.plugin', 'enabled', 's1', true)
+  await service.set('example.plugin', 'mode', 's1', 'manual')
+  assert.deepEqual(service.snapshot('s1').unregistered, {}, 'everything stored is still declared')
+
+  // Uninstalling the plugin leaves its values on disk (a reinstall resumes),
+  // and they become exactly what nobody declares.
+  dispose()
+  assert.deepEqual(service.snapshot('s1').unregistered, { 'example.plugin': ['enabled', 'mode'] })
+  // overrides/resolved stay registry-shaped: an undeclared plugin contributes
+  // nothing to them, which is exactly why unregistered had to be added.
+  assert.deepEqual(service.snapshot('s1').overrides, {})
+  assert.deepEqual(service.snapshot('s1').resolved, {})
+
+  // Re-registering a narrower version of it: one key is declared again, the
+  // other one stays orphaned under a live plugin.
+  const narrowed = sampleRegistration()
+  narrowed.items = [narrowed.items[0]]
+  service.register(narrowed)
+  assert.deepEqual(service.snapshot('s1').unregistered, { 'example.plugin': ['mode'] })
+
+  // A registered item belongs to reset(), which applies the sparse rule.
+  await assert.rejects(
+    () => service.dropUnregistered('example.plugin', 's1', 'enabled'),
+    (error) => error instanceof SessionSettingsError && error.code === 'bad-request',
+  )
+
+  const one = await service.dropUnregistered('example.plugin', 's1')
+  assert.equal(one.dropped, 1)
+  assert.deepEqual(one.unregistered, {})
+  assert.equal(service.getItem('example.plugin', 'enabled', 's1'), true, 'the declared value survives')
+  assert.deepEqual(one.overrides, { 'example.plugin': { enabled: true } })
+
+  const rest = await service.dropUnregistered(undefined, 's1')
+  assert.equal(rest.dropped, 0, 'a declared value is never an orphan, so nothing is left to drop')
+  assert.deepEqual(rest.overrides, { 'example.plugin': { enabled: true } })
+  assert.ok(table.records.get('s1') !== undefined, 'the record stays while a declared value lives in it')
+})
+
+test('dropping the last stored entry deletes the record, exactly like a reset does', async () => {
+  const { service, table } = await bootHost()
+  const dispose = service.register(sampleRegistration())
+  await service.set('example.plugin', 'enabled', 's1', true)
+  dispose()
+  const result = await service.dropUnregistered(undefined, 's1')
+  assert.equal(result.dropped, 1)
+  assert.deepEqual(result.overrides, {})
+  assert.deepEqual(result.unregistered, {})
+  assert.equal(table.records.get('s1'), undefined, 'an emptied record is removed from the domain')
+})
+
+test('dropping an absent target is a no-op, never an error', async () => {
+  const { service } = await bootHost()
+  service.register(sampleRegistration())
+  const result = await service.dropUnregistered('nobody.plugin', 's1')
+  assert.equal(result.dropped, 0)
+  assert.deepEqual(result.unregistered, {})
 })

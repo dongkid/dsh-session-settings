@@ -92,14 +92,21 @@
 
     get(pluginId, sessionId): Record<string, unknown> | undefined    // 完整解析值
     getItem(pluginId, itemKey, sessionId): unknown                   // 单项便捷读
+    snapshot(sessionId): { overrides, resolved, unregistered }       // v1.2 起带 unregistered
 
 读取是同步的（宿主半读内存表）。第一版不返回「哪一层赢」的元信息；需要时第二版加 getOverrides 看覆盖差异。
+
+v1.2 补的一件事：**残留值**。插件被卸载或改名后，它写过的值仍留在磁盘上（重装可续用），但没有任何
+注册项覆盖它们，页面既不能编辑也不知道它们存在。现在快照把它们列出来（pluginId → 未声明的 itemKey
+数组），页面底部显示「未加载插件的残留设置」，只允许清除（values.drop / dropUnregistered），不允许编辑。
+这与稀疏规则互不干扰：清除残留走删除，恢复默认仍只走 reset。
 
 ### 4.3 写入与恢复
 
     set(pluginId, itemKey, sessionId, value): Promise<void>     // 等于默认值 -> 自动删覆盖
     reset(pluginId, sessionId, itemKey?): Promise<void>         // 省略 itemKey = 该插件在本会话全恢复
     resetSession(sessionId): Promise<void>                      // 清空本会话全部覆盖
+    dropUnregistered(pluginId, sessionId, itemKey?)             // v1.2：删掉没有注册项覆盖的残留值
 
 ### 4.4 订阅与枚举
 

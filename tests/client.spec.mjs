@@ -219,10 +219,24 @@ function backendHandler(backend) {
         sessionId: SESSION,
         overrides: { 'demo.plugin': Object.assign({}, backend.values.overrides['demo.plugin'], { [body.itemKey]: body.value }) },
         resolved: { 'demo.plugin': Object.assign({}, backend.values.resolved['demo.plugin'], { [body.itemKey]: body.value }) },
+        unregistered: backend.values.unregistered ?? {},
       }
       return { status: 200, body: { ok: true, value: backend.values } }
     }
     if (url.includes('values.reset')) return { status: 200, body: { ok: true, value: backend.values } }
+    if (url.includes('values.drop')) {
+      // v1.2: drop every entry the caller did not declare — here the fixture's
+      // unregistered map, filtered the way the host filters it.
+      const unregistered = Object.assign({}, backend.values.unregistered ?? {})
+      let dropped = 0
+      for (const pluginId of Object.keys(unregistered)) {
+        if (body.pluginId !== undefined && body.pluginId !== pluginId) continue
+        dropped += unregistered[pluginId].length
+        delete unregistered[pluginId]
+      }
+      backend.values = Object.assign({}, backend.values, { unregistered })
+      return { status: 200, body: { ok: true, value: Object.assign({}, backend.values, { dropped }) } }
+    }
     return { status: 404, body: { ok: false, error: { code: 'unknown-method', message: 'no route' } } }
   }
 }
@@ -370,7 +384,7 @@ test('every bridge call is a prefixed JSON POST to one of the four protocol meth
   }
   const methods = new Set(harness.calls.map((call) => call.url.split('/api/')[1]))
   for (const method of methods) {
-    assert.ok(['registrations.list', 'values.get', 'values.set', 'values.reset'].includes(method), method)
+    assert.ok(['registrations.list', 'values.get', 'values.set', 'values.reset', 'values.drop'].includes(method), method)
   }
 })
 
@@ -815,4 +829,89 @@ test('control ids are scoped to the tab occurrence: two panes differ, one pane i
   const checkboxId = idOf(labelled)
   assert.ok(labelled.find('label').some((label) => label.props.htmlFor === checkboxId), 'label htmlFor matches the scoped id')
   assert.ok(labelled.find('input', (props) => props.type === 'checkbox')[0].props.name === checkboxId)
+})
+
+test('a select whose stored value left the option list says so instead of showing option one', async () => {
+  const backend = backendFixture()
+  backend.values.resolved['demo.plugin'].mode = 'legacy'
+  backend.values.overrides = { 'demo.plugin': { count: 7, mode: 'legacy' } }
+  const harness = createHarness(backend)
+  await harness.service.refresh(SESSION)
+  const page = harness.render()
+  const select = page.find('select')[0]
+  assert.equal(select.props.value, '\u0000current', 'the disabled placeholder is what is selected')
+  const options = page.find('option')
+  assert.equal(options.length, 3, 'two declared options plus the placeholder')
+  assert.equal(options[0].props.disabled, true, 'the placeholder can never be re-picked')
+  assert.ok(page.textOf(options[0]).includes('当前值：legacy（不在选项中）'), page.textOf(options[0]))
+  assert.ok(!page.textOf(options[1]).includes('legacy'), 'option one is not silently used as the current value')
+})
+
+test('stored entries nobody declares are listed with a two-step removal', async () => {
+  const backend = backendFixture()
+  backend.values.unregistered = { 'ghost.plugin': ['left', 'behind'] }
+  const harness = createHarness(backend)
+  await harness.service.refresh(SESSION)
+  const page = harness.render()
+  assert.ok(page.text.includes('未加载插件的残留设置'), page.text.slice(0, 400))
+  assert.ok(page.text.includes('ghost.plugin'))
+  assert.ok(page.text.includes('2 项'))
+  assert.equal(page.find('input').length, 3, 'the orphan block adds no control that could edit it')
+  // First click arms, second click removes: nothing is deleted by one click.
+  page.buttonExact('清除').props.onClick()
+  assert.equal(harness.calls.filter((call) => call.url.includes('values.drop')).length, 0)
+  const armed = harness.render()
+  assert.ok(armed.buttonExact('确认清除？') !== undefined, armed.text.slice(0, 400))
+  armed.buttonExact('确认清除？').props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  const after = harness.render()
+  assert.ok(!after.text.includes('未加载插件的残留设置'), 'the block disappears once nothing is left')
+  assert.ok(after.text.includes('已清除 2 项'), after.text.slice(0, 300))
+  assert.deepEqual(harness.calls.filter((call) => call.url.includes('values.drop')).map((call) => call.body), [{ sessionId: SESSION, pluginId: 'ghost.plugin' }])
+})
+
+test('a host without values.drop reports it and leaves the rest of the page usable', async () => {
+  const backend = backendFixture()
+  backend.values.unregistered = { 'ghost.plugin': ['left'] }
+  const harness = createHarness(backend)
+  await harness.service.refresh(SESSION)
+  harness.handler(() => ({ status: 404, body: { ok: false, error: { code: 'unknown-method', message: 'no such method' } } }))
+  harness.render().buttonExact('清除').props.onClick()
+  harness.render().buttonExact('确认清除？').props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  const after = harness.render()
+  assert.ok(after.text.includes('宿主版本较旧，暂不支持清除残留值'), after.text.slice(0, 400))
+  assert.ok(!/只读|Read-only/.test(after.text), 'an older host is not a read-only condition')
+  assert.equal(after.find('input', (props) => props.type === 'text')[0].props.disabled, false, 'the normal controls stay editable')
+})
+
+test('a background re-read keeps the page and says it is refreshing', async () => {
+  const harness = createHarness()
+  await harness.service.refresh(SESSION)
+  const pending = harness.service.refresh(SESSION)
+  await new Promise((resolve) => setTimeout(resolve, 2))
+  const during = harness.render()
+  assert.ok(during.text.includes('刷新中'), during.text.slice(0, 300))
+  assert.ok(during.text.includes('演示插件'), 'the snapshot stays on screen while the re-read is in flight')
+  assert.ok(!during.text.includes('正在读取设置'), 'a silent refresh never falls back to the loading placeholder')
+  assert.equal(during.find('select').length, 1, 'controls never unmount during a re-read')
+  await pending
+  const after = harness.render()
+  assert.ok(!after.text.includes('刷新中'), 'the indicator clears when the read settles')
+})
+
+test('a failed background re-read keeps the values and only adds a notice', async () => {
+  const harness = createHarness()
+  await harness.service.refresh(SESSION)
+  harness.backend.failGet = true
+  await harness.service.refresh(SESSION)
+  const page = harness.render()
+  assert.ok(page.text.includes('刷新失败，下面显示的是上次读取的值'), page.text.slice(0, 300))
+  assert.ok(page.text.includes('演示插件'), 'the last good snapshot is still rendered')
+  assert.equal(page.find('select').length, 1, 'controls stay, so the failure does not blank the page')
+  // And the next read that works retires the line it produced.
+  harness.backend.failGet = false
+  await harness.service.refresh(SESSION)
+  const recovered = harness.render()
+  assert.ok(!recovered.text.includes('刷新失败'), recovered.text.slice(0, 300))
 })

@@ -1,11 +1,12 @@
 {
   "name": "dsh-session-settings",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Per-session settings infrastructure for DSH: a native right-sidebar settings page plus a host-side store and API that other plugins register their options into.",
   "type": "module",
   "license": "MIT",
   "scripts": {
-    "test": "node --test \"tests/**/*.spec.mjs\""
+    "test": "node --test \"tests/**/*.spec.mjs\"",
+    "probe": "node scripts/api-probe.mjs"
   },
   "main": "lib/index.js",
   "exports": {
@@ -15,6 +16,7 @@
   },
   "files": [
     "lib",
+    "scripts",
     "cordis.patch.yml",
     "README.md",
     "docs"

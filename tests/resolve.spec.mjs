@@ -22,6 +22,8 @@ import {
   buildSnapshot,
   setValue,
   resetValues,
+  unregisteredEntries,
+  removeEntries,
   reconcileSessionIds,
 } from '../lib/resolve.js'
 
@@ -254,3 +256,34 @@ test('reconcileSessionIds keeps existing sessions and lists the rest', () => {
   // Archived sessions still appear in list(), so they are never stale.
   assert.deepEqual(reconcileSessionIds(['kept', 'archived'], ['kept', 'archived']), { keep: ['archived', 'kept'], stale: [] })
 })
+
+test('unregisteredEntries reports exactly what no registration covers', () => {
+  const first = normalizeRegistration(registration())
+  // One stored key is declared, one was dropped by the consumer; the second
+  // plugin is not registered at all (uninstalled or renamed).
+  const stored = {
+    'example.plugin': { enabled: true, gone: 'x' },
+    'other.plugin': { anything: [1, 2] },
+  }
+  assert.deepEqual(unregisteredEntries([first], stored), {
+    'example.plugin': ['gone'],
+    'other.plugin': ['anything'],
+  })
+  assert.deepEqual(unregisteredEntries([first], {}), {})
+  assert.deepEqual(unregisteredEntries([first], { 'example.plugin': { enabled: true } }), {})
+  // Keys are sorted, so the page's order never depends on write order.
+  assert.deepEqual(unregisteredEntries([], { 'gone.plugin': { z: 1, a: 2 } }), { 'gone.plugin': ['a', 'z'] })
+})
+
+test('removeEntries prunes emptied groups so the sparse rule still holds', () => {
+  const values = { 'a.plugin': { one: 1, two: 2 }, 'b.plugin': { only: true } }
+  const next = removeEntries(values, [
+    { pluginId: 'a.plugin', itemKey: 'one' },
+    { pluginId: 'b.plugin', itemKey: 'only' },
+  ])
+  assert.deepEqual(next, { 'a.plugin': { two: 2 } }, 'an emptied group is deleted, not stored empty')
+  assert.deepEqual(removeEntries(values, [{ pluginId: 'nope', itemKey: 'x' }]), values, 'absent targets are ignored')
+  assert.deepEqual(removeEntries(values, []), values)
+  assert.deepEqual(values, { 'a.plugin': { one: 1, two: 2 }, 'b.plugin': { only: true } }, 'the input is never mutated')
+})
+

@@ -2,6 +2,7 @@
 
 > 由 Lead 冻结。宿主半与客户端半必须严格按本文件实现；任何一方要改协议，先给 lead 发消息，不得自行改动实现与协议。
 > 修订：v1.1（2026-10-13，Lead）—— §1 的状态码按「方法实际所需能力」判定，不是能力集合一刀切（见 §1 的能力表）。触发原因：reviewer-1 指出 sessionPersistence 缺失时的字面不一致。
+> 修订：v1.2（2026-12-02）—— **只增不改**：新增方法 §2.5 `values.drop`，以及 values.* 响应里新增字段 `unregistered`。v1 的四个方法与原有字段一字未动，旧客户端与旧宿主仍可互操作。
 
 ## 1. 传输
 
@@ -23,7 +24,7 @@
 - 信任闸门：每个 handler 第一行执行。规则与官方 isTrustedApiRequest 一致（Host 必须是回环或命中 ctx.webStartup.trustedHosts（0.2.1+；0.2.0 回退 ctx.webRuntime.trustedHosts）；sec-fetch-site: cross-site 拒绝；Origin 必须同 hostname，或等于桌面壳的 dsh-app://app）。官方包不导出该 helper，本插件自带一份实现，信任列表按请求现读。
 - 客户端调用自家前缀时不得硬写前导斜杠（反代子路径会丢前缀），必须走一个前缀安全的 URL 构造器。
 
-## 2. 方法表（v1 只有四个）
+## 2. 方法表（v1 四个方法；v1.2 增补 2.5）
 
 ### 2.1 registrations.list
 
@@ -53,9 +54,15 @@
 ### 2.2 values.get
 
     请求  { sessionId: string }
-    响应  { sessionId, overrides: { [pluginId]: { [itemKey]: unknown } }, resolved: { [pluginId]: { [itemKey]: unknown } } }
+    响应  { sessionId, overrides: { [pluginId]: { [itemKey]: unknown } }, resolved: { [pluginId]: { [itemKey]: unknown } },
+            unregistered: { [pluginId]: string[] } }
 
     overrides 只含被改过且不同于默认值的项；resolved 是解析后的完整值（默认 + 覆盖）。
+
+    unregistered 是 v1.2 新增字段：磁盘上存着、但没有任何注册项覆盖的条目
+    （插件被卸载或改名，或插件还在但那一项被删了）。键是 pluginId，值是该插件下
+    未被声明的 itemKey 数组，已排序。旧宿主不返回这个字段，客户端按空对象处理；
+    旧客户端忽略它。
 
 ### 2.3 values.set
 
@@ -71,6 +78,22 @@
 
     省略 pluginId = 清空该会话全部覆盖；给 pluginId 不给 itemKey = 该插件在本会话全部恢复；两个都给 = 单项恢复。
 
+### 2.5 values.drop
+
+    （v1.2 新增；v1 的宿主不认识这个方法，返回 404 unknown-method。）
+
+    请求  { sessionId: string, pluginId?: string, itemKey?: string }
+    响应  与 values.get 相同的形状，另加 dropped: number
+
+    只删 §2.2 的 unregistered 里列出的条目。已被注册的项一律拒绝（400 bad-request），
+    因为「恢复默认」属于 values.reset，必须按稀疏规则与默认值比较；把两件事混在
+    一起就会绕开那条规则。
+
+    省略 pluginId = 删掉本会话的全部残留；给 pluginId 不给 itemKey = 该插件下的全部
+    残留（含「插件还在、选项已删」这一类）；两个都给 = 单个残留项。
+    dropped 是实际删掉的条目数，可能为 0（重复点击不会报错）。
+    未登记的 pluginId 在这里不是错误——它正是要被删的对象。
+
 ## 3. 宿主进程内服务 API（ctx.sessionSettings，宿主半）
 
     register(registration): () => void            // 声明式项只能由宿主半注册
@@ -81,10 +104,11 @@
     reset(pluginId, sessionId, itemKey?): Promise<void>
     resetSession(sessionId): Promise<void>
     subscribe(listener): () => void
+    dropUnregistered(pluginId, sessionId, itemKey?): Promise<{ ...snapshot, dropped }>   // v1.2
 
     变更通知 change：{ kind: 'registered' | 'unregistered' | 'values', pluginId?, sessionId?, itemKey? }
 
-    实现可在此基础上提供附加方法（当前有 snapshot(sessionId) → { overrides, resolved } 与 storageStatus() → 耐久性状态），
+    实现可在此基础上提供附加方法（当前有 snapshot(sessionId) → { overrides, resolved, unregistered } 与 storageStatus() → 耐久性状态），
     供桥与诊断使用；对消费方的承诺以本表为准，附加方法不承诺兼容。
 
 ## 4. 浏览器进程内服务 API（ctx.sessionSettings，客户端半）
