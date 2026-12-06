@@ -3,6 +3,7 @@
 > 由 Lead 冻结。宿主半与客户端半必须严格按本文件实现；任何一方要改协议，先给 lead 发消息，不得自行改动实现与协议。
 > 修订：v1.1（2026-10-13，Lead）—— §1 的状态码按「方法实际所需能力」判定，不是能力集合一刀切（见 §1 的能力表）。触发原因：reviewer-1 指出 sessionPersistence 缺失时的字面不一致。
 > 修订：v1.2（2026-12-02）—— **只增不改**：新增方法 §2.5 `values.drop`，以及 values.* 响应里新增字段 `unregistered`。v1 的四个方法与原有字段一字未动，旧客户端与旧宿主仍可互操作。
+> 修订：v1.3（2026-12-05）—— **只增不改**：新增 §2.6–§2.10 五个方法（工作区模板层）、第二个宿主服务 `ctx.sessionTemplates`、第二个存储域 `session_templates`。v1/v1.2 的五个方法、字段与存储记录一字未动。
 
 ## 1. 传输
 
@@ -24,7 +25,7 @@
 - 信任闸门：每个 handler 第一行执行。规则与官方 isTrustedApiRequest 一致（Host 必须是回环或命中 ctx.webStartup.trustedHosts（0.2.1+；0.2.0 回退 ctx.webRuntime.trustedHosts）；sec-fetch-site: cross-site 拒绝；Origin 必须同 hostname，或等于桌面壳的 dsh-app://app）。官方包不导出该 helper，本插件自带一份实现，信任列表按请求现读。
 - 客户端调用自家前缀时不得硬写前导斜杠（反代子路径会丢前缀），必须走一个前缀安全的 URL 构造器。
 
-## 2. 方法表（v1 四个方法；v1.2 增补 2.5）
+## 2. 方法表（v1 四个方法；v1.2 增补 2.5；v1.3 增补 2.6–2.10）
 
 ### 2.1 registrations.list
 
@@ -94,6 +95,77 @@
     dropped 是实际删掉的条目数，可能为 0（重复点击不会报错）。
     未登记的 pluginId 在这里不是错误——它正是要被删的对象。
 
+### 2.6 templates.list
+
+    （v1.3 新增；v1.2 的宿主不认识这个方法，返回 404 unknown-method。）
+
+    请求  { sessionId?: string }
+    响应  {
+      templates: TemplateSummary[]
+      workspace: WorkspaceTemplateInfo | null
+      storage: { available: boolean, backend: string, reason: string | null }
+    }
+
+    TemplateSummary {
+      templateId: string
+      name: string
+      createdAt: number
+      updatedAt: number
+      itemCount: number
+      usedByWorkspaces: string[]      // 把这份模板当默认起点的工作区 id
+    }
+
+    WorkspaceTemplateInfo {
+      workspaceId: string
+      title: string
+      path: string
+      defaultTemplateId: string | null
+      defaultTemplateName: string | null
+    }
+
+    模板存储不可用时本方法仍然 200：templates 返回空数组、storage.available=false，页面据此把
+    整个模板区块显示为不可用，而不是整页报错。省略 sessionId 时 workspace 为 null。
+
+### 2.7 templates.save
+
+    请求  { sessionId?: string, templateId?: string, name?: string }
+    响应  TemplateRecord = { templateId, name, createdAt, updatedAt, values }
+
+    三种用法，按字段组合决定：
+      只有 sessionId          → 把该会话的完整解析值存成一份新模板
+      sessionId + templateId  → 用该会话的完整解析值覆盖这份模板的内容
+      只有 templateId (+name) → 只改名字，内容不动
+
+    name 由页面预填（默认是工作区目录名）；宿主负责去重：重名追加 " (2)"、" (3)"…，最终名字
+    放在响应里。不覆盖、不静默合并。覆盖模板内容不会改变任何已经抄过它的会话——模板只是
+    初始化参考（design-v2-templates.md §3）。
+
+### 2.8 templates.remove
+
+    请求  { templateId: string }
+    响应  { removed: boolean, clearedDefaults: number }
+
+    删除模板本体，并清掉所有指向它的工作区默认指针（clearedDefaults = 清掉的条数）。
+    已经抄过这份模板的会话不受影响。
+
+### 2.9 templates.apply
+
+    请求  { templateId: string, sessionId: string }
+    响应  { templateId: string, name: string, sessionId: string, itemCount: number }
+
+    把模板的值抄进该会话，**整体替换**该会话的设置（不是合并）。走稀疏规则：等于插件默认值
+    的项不落盘，所以 itemCount 是实际写入的项数，可能小于模板自身的 itemCount。
+    这是唯一会抹掉会话里手工改动的写方法，页面必须两步确认后才调用。
+
+### 2.10 workspace.default.set
+
+    请求  { sessionId: string, templateId: string | null }
+    响应  { workspace: WorkspaceTemplateInfo }
+
+    把该会话所属工作区的默认模板指针指向 templateId；null = 清除指针（该工作区回到「没有
+    默认模板」= v1 行为）。工作区由宿主按会话 cwd 解析，调用方不传路径。
+    会话不属于任何工作区时 400 bad-request。
+
 ## 3. 宿主进程内服务 API（ctx.sessionSettings，宿主半）
 
     register(registration): () => void            // 声明式项只能由宿主半注册
@@ -110,6 +182,19 @@
 
     实现可在此基础上提供附加方法（当前有 snapshot(sessionId) → { overrides, resolved, unregistered } 与 storageStatus() → 耐久性状态），
     供桥与诊断使用；对消费方的承诺以本表为准，附加方法不承诺兼容。
+
+    以下属于 v1.3 的**第二个宿主服务** ctx.sessionTemplates（与 ctx.sessionSettings 分开，
+    互不影响；v1 的五个消费方完全不需要它）：
+
+    status(): { available, backend, reason }
+    list(): TemplateSummary[]
+    get(templateId): TemplateRecord | undefined
+    workspaces(): { workspaceId, title, path }[]
+    workspaceOf(sessionId): WorkspaceTemplateInfo | undefined
+    save({ sessionId?, templateId?, name? }): Promise<TemplateRecord>
+    remove(templateId): Promise<{ removed, clearedDefaults }>
+    apply(templateId, sessionId): Promise<{ templateId, name, sessionId, itemCount }>
+    setDefault(workspaceId, templateId | null): Promise<{ workspaceId, templateId }>
 
 ## 4. 浏览器进程内服务 API（ctx.sessionSettings，客户端半）
 
@@ -131,6 +216,17 @@
 - 写路径：table.update(sessionId, fn) 原子读改写；读取走 table.get。
 - 清空：某插件 map 空 → 删该键；values 空 → table.delete(sessionId)。
 - 对账：仅用 ctx.sessionPersistence.list() 得到现存会话集合做差集清理；禁止用 session/disposed 触发删除。
+
+v1.3 新增域（与上面这个域物理隔离）：
+
+- 域：session_templates，version 1，layout per-record，invalidRecords backup-and-skip，两张表：
+
+      templates           key = templateId（'tpl-' + 32 位十六进制）  { templateId, name, createdAt, updatedAt, values }
+      workspace_defaults  key = workspaceId（uuid）                  { workspaceId, templateId, updatedAt }
+
+- 落盘 <DSH_HOME>/storages/session_templates/。回滚 = 删掉这个目录，session_settings 一个字节不动。
+- 该域**没有**内存降级：storageDomain 不可用时模板方法返回 503 storage-unavailable（模板是长期资产，
+  静默退化成内存等于丢数据）。
 
 ## 6. 错误码表
 

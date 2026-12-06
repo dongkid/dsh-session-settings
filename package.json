@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-settings",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Per-session settings infrastructure for DSH: a native right-sidebar settings page plus a host-side store and API that other plugins register their options into.",
   "type": "module",
   "license": "MIT",

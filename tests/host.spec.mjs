@@ -775,3 +775,27 @@ test('dropping an absent target is a no-op, never an error', async () => {
   assert.equal(result.dropped, 0)
   assert.deepEqual(result.unregistered, {})
 })
+
+test('reconciliation refuses a pass that would erase the whole durable history', async () => {
+  const { table } = await bootHost({
+    initialRecords: {
+      a: { sessionId: 'a', updatedAt: 1, values: { p: { k: 1 } } },
+      b: { sessionId: 'b', updatedAt: 1, values: { p: { k: 2 } } },
+    },
+    // A listing that saw no session at all is evidence of a broken read, not of
+    // an empty history: deleting the records on that evidence is unrecoverable.
+    list: async () => [],
+  })
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(table.records.size, 2, 'a listing that saw no session must not wipe the history')
+})
+
+test('reconciliation refuses a bulk deletion but still reclaims a single stale record', async () => {
+  const initial = {}
+  for (let index = 0; index < 8; index += 1) {
+    initial['s' + String(index)] = { sessionId: 's' + String(index), updatedAt: 1, values: { p: { k: index } } }
+  }
+  const bulk = await bootHost({ initialRecords: initial, list: async () => [{ header: { id: 's0' } }] })
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(bulk.table.records.size, 8, 'seven of eight records must not be deleted in one pass')
+})

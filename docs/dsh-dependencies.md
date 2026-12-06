@@ -18,6 +18,7 @@
 | 4 | dsh-webStartup（0.2.1+，可选；0.2.0 对应 dsh-webRuntime）+ WebServer 的监听事实 | `ctx.get('webStartup').trustedHosts`（每次请求重新读取；缺失时回退 `ctx.get('webRuntime').trustedHosts`）；另读 `ctx.webServer.host` 与 `.protocol` 供信任闸门使用 | **降级**：信任列表读不到时只剩"回环 + 监听地址"；通过这三者之外的域名访问时页面报"信任校验未通过 (forbidden)" |
 | 5 | dsh-session-persistence（可选） | `ctx.get('sessionPersistence').list()`，用于把已不存在的会话的记录对账清掉 | **降级**：对账被禁用并告警；已删会话的残留记录不会被清理 |
 | 6 | profileContext（可选） | `ctx.get('profileContext')`，写进记录里的 `profile` 字段（诊断用） | **降级**：字段缺失 |
+| 6.1 | **dsh-workspace** 的 `ctx.workspaceRegistry`（v1.3 起，可选） | `ctx.get('workspaceRegistry').list()` → `{ id, title, path }[]`；用于把会话的 `header.cwd` 映射到工作区 | **降级**：模板层整体不可用（模板区块隐藏），v1 的两层解析与存储完全不受影响 |
 
 ### 浏览器半边（lib/client.js）
 
@@ -44,6 +45,9 @@
 | 契约 | 形式 | 由谁消费 |
 |---|---|---|
 | 残留值（v1.2） | 快照多带 `unregistered: { pluginId: string[] }`；HTTP 侧多一个方法 `values.drop`；宿主服务多一个 `dropUnregistered(...)` | 目前只有本插件页面用（显示 + 清除） |
+| 宿主服务 `ctx.sessionTemplates`（v1.3） | `list` / `get` / `status` / `workspaces` / `workspaceOf` / `save` / `remove` / `apply` / `setDefault` | 目前只有本插件页面用。它与 `ctx.sessionSettings` **是两个服务**，v1 的五个消费方完全不需要它 |
+| 存储域 `session_templates`（v1.3） | 两张表：`templates`（key = templateId）、`workspace_defaults`（key = workspaceId），落盘 `<DSH_HOME>/storages/session_templates/` | 本插件自有；**没有内存降级**——该域打不开时模板方法返回 503 |
+| HTTP 协议 v1.3 | 新增 `templates.list` / `templates.save` / `templates.remove` / `templates.apply` / `workspace.default.set` | 本插件的浏览器半边 |
 
 ## 三、对 DSH 做出的变更
 
@@ -56,6 +60,8 @@
 | 存储域 `session_settings` | `storageDomain.open(...)` | 数据由本插件拥有，不写进会话日志 |
 | 右侧栏标签类型 `session-settings` + 两条插槽席位 | `sidebarRightTabs.register` / `slots.register` | 席位 key 必须等于类型 id |
 | 浏览器服务 `sessionSettings` | `ctx.provide('sessionSettings', service)` | 同上，名字是契约 |
+| 宿主服务 `sessionTemplates`（v1.3） | cordis Service | 与 `sessionSettings` 分开，改它不会波及五个消费方 |
+| 存储域 `session_templates`（v1.3） | `storageDomain.open(...)` | 与 `session_settings` 物理隔离，回滚 = 删目录 |
 
 **DSH 周边只有 profile**：`dependencies` 里一条 `link:` + `dsh.profile.bundles` 里一条名字。
 
@@ -68,6 +74,7 @@
 5. **2026-12-02（0.2.0）：下拉框如实显示未知值**。存的值不在 `options` 里时，插入一个禁用的 `当前值：X（不在选项中）` 占位并选中它，而不是回落到第一项（那是界面在撒谎）。
 6. **2026-12-02（0.2.0）：残留值可见可清**。见 §2「残留值」一行与协议 v1.2。页面底部新增区块，按插件一行、两步确认；**只要一个插件都没注册就不显示该区块**（那种状态意味着宿主没启动好，不能在那里提供删数据的按钮）。
 7. **2026-12-02（0.2.0）：信任闸门与官方对齐**。补上「监听地址字面量」接受分支（读 `ctx.webServer.host`）、Origin 改为按完整 `host:port` 比较并只认 http(s)，保留 `dsh-app://app` 这一条桌面壳豁免。取舍说明：仍然不是认证，只是把「谁可以到达这条路由」判得与官方一致，认证照旧由 `auth: 'required'` 承担。
+8. **2026-12-05（0.3.0）：新增工作区模板层**。模板是**初始化参考**，不是运行时依赖：会话创建时把模板的值抄一份进自己的设置，之后模板怎么改都与该会话无关。因此 `lib/resolve.js` 的两层解析、`lib/store.js` 的记录形状、v1 的五个方法与存储域**一行都没改**。新增 `lib/templates.js`、第二个服务 `sessionTemplates`、第二个存储域 `session_templates`、五个协议方法。详见 `docs/design-v2-templates.md`。
 
 ## 四、升级 DSH 后要跑的核对清单
 
@@ -110,3 +117,5 @@ token 只在启动那一刻打印一次，没记下来就重启一次 DSH。换 
 7. **会话级设置会随会话 id 走**：resume 延续；fork 产生新 id 所以**不**延续；Web 的"新建会话"会复用同一个空白会话 id（`ui-workspace` 的 blank 复用），所以**在空白会话里改过的值会被下一个新会话继承**——这条容易被感知成"有时带过来有时不带"，属于 DSH 产品语义，不是本插件的 bug。
 8. **卸载时不排空写链**：`store.close()` 只停重试定时器并关域，不 await 在飞的写任务。域自身 close 会 drain，数据不丢，但在飞写入可能在日志里留下 close 之后的失败记录。
 9. **devDependencies 落后于运行时**：钉的是 cordis 4.0.4 / storage-domain 0.2.0-rc.2，而 0.2.3-alpha.2 跑的是 cordis 4.2.0-alpha.1 / storage-domain 0.2.3-alpha.2。单测因此没有覆盖真实契约，升级 DSH 时这些用例的"绿"不代表运行时没问题。
+10. **工作区映射靠路径字符串相等**：会话只有 `header.cwd`，工作区只有 `path`，两者都应是 canonical 绝对路径。一旦 DSH 改了 `cwd` 的规范化规则（大小写、分隔符、UNC），映射会静默失配——表现为「新会话没有套用工作区模板」。届时改用 `registry.resolveByPath()` 兜底。
+11. **物化与首轮读的竞态**：`session/created` 是同步钩子、写存储是异步，首轮读可能早于写落盘（毫秒级），消费方在那一瞬间看到的是插件默认值。**不要**为了消除它而让钩子抛错——那会否决会话创建。

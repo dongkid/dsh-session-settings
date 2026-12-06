@@ -10,7 +10,18 @@ Per-session settings infrastructure for DeepSeek Harness.
 - Overrides are stored per session through the official storage domain
   (`<DSH_HOME>/storages/session_settings/`); nothing is written into session logs or the profile patch.
 
-Design: [docs/design-v1.md](docs/design-v1.md). Wire contract: [docs/protocol-v1.md](docs/protocol-v1.md).
+Design: [docs/design-v1.md](docs/design-v1.md) (per-session settings), [docs/design-v2-templates.md](docs/design-v2-templates.md) (workspace templates). Wire contract: [docs/protocol-v1.md](docs/protocol-v1.md).
+
+## 0.3.0 变了什么（不用术语版）
+
+1. **可以把调好的设置存成「模板」了**：把某个会话调到满意的样子，点「保存为模板」；再把它设成某个工作区的默认起点。以后在那个目录里新建会话，一开就是那个样子，不用再一项项调。
+2. **模板只是起点，不是活的引用**：会话一旦开始，模板怎么改都**不会**影响它。想换成新的模板，在那个会话里点「应用模板」即可——这一步会覆盖该会话的全部设置，所以要点两下确认。
+3. **「恢复默认」没变**：还是回到插件的出厂值，模板不参与。想回到「这个项目的标准」，用「应用模板」。两个按钮各干一件事，不混。
+4. **模板可以改、可以改名、可以删**：改模板只影响以后抄它的会话；删模板会顺带清掉「哪个工作区把它当默认」的记录，已经抄过的会话不受影响。
+5. **数据分开存**：模板放在新目录 `storages/session_templates/`，和原来的会话设置物理隔离。**回滚 = 删掉这个目录**，你现有的 122 个会话记录一个字节都不会动。
+6. 协议追加 v1.3：新增五个方法（`templates.list` / `templates.save` / `templates.remove` / `templates.apply` / `workspace.default.set`），v1/v1.2 的五个方法、字段、存储记录**一字未动**。
+
+升级到 0.3.0 后需要**重启 DSH**（宿主半变了）并**强制刷新页面**（浏览器半变了）。
 
 Status: 可用（宿主服务 + 浏览器页面 + 存储 + 桥接 + 界面）。依赖与升级对照见 [docs/dsh-dependencies.md](docs/dsh-dependencies.md)。
 

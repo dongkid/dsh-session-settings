@@ -237,8 +237,104 @@ function backendHandler(backend) {
       backend.values = Object.assign({}, backend.values, { unregistered })
       return { status: 200, body: { ok: true, value: Object.assign({}, backend.values, { dropped }) } }
     }
+    // The v1.3 template layer, only for a backend that declares one: the
+    // default fixture is an OLDER host, which is what most tests want.
+    if (backend.templates !== undefined) {
+      const templates = backend.templates
+      if (url.includes('templates.list')) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            value: {
+              templates: templates.available ? templates.templates : [],
+              workspace: templates.workspace,
+              storage: { available: templates.available, backend: templates.available ? 'storageDomain' : 'unavailable', reason: templates.reason },
+            },
+          },
+        }
+      }
+      if (url.includes('templates.save')) {
+        // Host-side dedupe (design §6): a taken name gains " (2)", and the FINAL
+        // name is what the response carries.
+        let finalName = body.name
+        if (typeof finalName === 'string' && templates.templates.some((row) => row.name === finalName && row.templateId !== body.templateId)) {
+          finalName = finalName + ' (2)'
+        }
+        if (body.templateId !== undefined) {
+          const row = templates.templates.find((entry) => entry.templateId === body.templateId)
+          if (body.name !== undefined) row.name = finalName
+          if (body.sessionId !== undefined) row.itemCount = 5
+          row.updatedAt = 3
+          return { status: 200, body: { ok: true, value: { templateId: row.templateId, name: row.name, createdAt: row.createdAt, updatedAt: row.updatedAt, values: row.values } } }
+        }
+        const created = { templateId: 'tpl-' + String(templates.nextId), name: finalName, createdAt: 3, updatedAt: 3, itemCount: 5, usedByWorkspaces: [], values: {} }
+        templates.nextId += 1
+        templates.templates.push(created)
+        return { status: 200, body: { ok: true, value: created } }
+      }
+      if (url.includes('templates.remove')) {
+        const index = templates.templates.findIndex((row) => row.templateId === body.templateId)
+        if (index >= 0) templates.templates.splice(index, 1)
+        let clearedDefaults = 0
+        if (templates.workspace !== null && templates.workspace.defaultTemplateId === body.templateId) {
+          templates.workspace = Object.assign({}, templates.workspace, { defaultTemplateId: null, defaultTemplateName: null })
+          clearedDefaults = 1
+        }
+        return { status: 200, body: { ok: true, value: { removed: index >= 0, clearedDefaults } } }
+      }
+      if (url.includes('templates.apply')) {
+        const row = templates.templates.find((entry) => entry.templateId === body.templateId)
+        // protocol §2.9: REPLACE the session's values (sparse), never merge.
+        backend.values = {
+          sessionId: body.sessionId,
+          overrides: row.values,
+          resolved: Object.assign({ 'demo.plugin': {} }, row.values),
+        }
+        let itemCount = 0
+        for (const pluginId of Object.keys(row.values)) itemCount += Object.keys(row.values[pluginId]).length
+        return { status: 200, body: { ok: true, value: { templateId: row.templateId, name: row.name, sessionId: body.sessionId, itemCount } } }
+      }
+      if (url.includes('workspace.default.set')) {
+        const target = body.templateId === null || body.templateId === undefined
+          ? null
+          : templates.templates.find((row) => row.templateId === body.templateId)
+        templates.workspace = Object.assign({}, templates.workspace, {
+          defaultTemplateId: target === null ? null : target.templateId,
+          defaultTemplateName: target === null ? null : target.name,
+        })
+        return { status: 200, body: { ok: true, value: { workspace: templates.workspace } } }
+      }
+    }
     return { status: 404, body: { ok: false, error: { code: 'unknown-method', message: 'no route' } } }
   }
+}
+
+/** A host that ALSO speaks the v1.3 template methods (protocol §2.6-§2.10). */
+function templatesFixture(overrides = {}) {
+  const backend = backendFixture()
+  backend.templates = Object.assign({
+    available: true,
+    reason: null,
+    templates: [{
+      templateId: 'tpl-1',
+      name: '研究',
+      createdAt: 1,
+      updatedAt: 2,
+      itemCount: 5,
+      usedByWorkspaces: [],
+      values: { 'demo.plugin': { count: 9 } },
+    }],
+    workspace: {
+      workspaceId: 'w1',
+      title: '演示工作区',
+      path: 'D:/work/dsh-session-settings',
+      defaultTemplateId: null,
+      defaultTemplateName: null,
+    },
+    nextId: 2,
+  }, overrides)
+  return backend
 }
 
 /** A fresh plugin activation over a fresh fetch stub. */
@@ -254,6 +350,7 @@ function createHarness(backend = backendFixture(), options = {}) {
   const calls = []
   const load = { maxInFlight: 0 }
   let inFlight = 0
+  let hung = 0
   let handler = backendHandler(backend)
   globalThis.fetch = async (url, init) => {
     const body = init.body === undefined ? {} : JSON.parse(init.body)
@@ -261,6 +358,13 @@ function createHarness(backend = backendFixture(), options = {}) {
     load.maxInFlight = Math.max(load.maxInFlight, inFlight)
     calls.push({ url, body, method: init.method, contentType: init.headers['content-type'], credentials: init.credentials })
     await new Promise((resolve) => setTimeout(resolve, 5))
+    // A host that never answers: the page must recover on its own deadline
+    // instead of leaving every control disabled forever.
+    if (Array.isArray(options.hang) && options.hang.some((needle) => url.includes(needle))
+      && (options.hangCount === undefined || hung < options.hangCount)) {
+      hung += 1
+      await new Promise(() => {})
+    }
     let answer
     if (options.authRequired === true && options.authenticationProviderAvailable === false) {
       answer = { status: 503, body: null }
@@ -307,6 +411,7 @@ function createHarness(backend = backendFixture(), options = {}) {
     mod,
     handler(next) { handler = next },
     service: provided.sessionSettings,
+    templates: provided.sessionTemplates,
     render: (sessionId = SESSION, standardProps = {}) => mount(ReactStub.createElement(bodySeat.Component, Object.assign({ sessionId }, tabProps, standardProps))),
     renderTitle: (sessionId = SESSION, standardProps = {}) => mount(ReactStub.createElement(titleSeat.Component, Object.assign({ sessionId }, tabProps, standardProps))),
   }
@@ -915,3 +1020,265 @@ test('a failed background re-read keeps the values and only adds a notice', asyn
   const recovered = harness.render()
   assert.ok(!recovered.text.includes('刷新失败'), recovered.text.slice(0, 300))
 })
+
+/* ------------------------------------------------- template layer (v1.3) */
+
+/** The collapsible block's own header button (collapsed by default). */
+const blockToggle = (page) => page.find('button').find((button) => page.textOf(button).includes('模板（'))
+const templateCalls = (harness, method) => harness.calls.filter((call) => call.url.includes('/' + method))
+
+test('an older host without the template methods hides the template layer and keeps the page usable', async () => {
+  // The default fixture answers 404 unknown-method for every template method.
+  const harness = createHarness()
+  await harness.service.refresh(SESSION)
+  await harness.templates.list(SESSION)
+  const page = harness.render()
+  assert.ok(!page.text.includes('工作区模板'), 'no template strip: ' + page.text.slice(0, 240))
+  assert.equal(blockToggle(page), undefined, 'no template block')
+  assert.ok(!/版本不匹配|version mismatch/.test(page.text), 'an old host is not an error bar')
+  assert.ok(!/只读|Read-only/.test(page.text), 'an old host is not a read-only page either')
+  assert.equal(page.find('input', (props) => props.type === 'checkbox').length, 1, 'the session controls still render')
+  assert.equal(page.find('input', (props) => props.type === 'checkbox')[0].props.disabled, false, 'and stay editable')
+})
+
+test('a template store that cannot be used shows the reason and offers no button at all', async () => {
+  const backend = templatesFixture({ available: false, reason: 'storageDomain.open failed: disk is full' })
+  const harness = createHarness(backend)
+  await harness.service.refresh(SESSION)
+  await harness.templates.list(SESSION)
+  const page = harness.render()
+  assert.ok(page.text.includes('模板不可用'), page.text.slice(0, 300))
+  assert.ok(page.text.includes('disk is full'), 'the host reason is shown: ' + page.text.slice(0, 300))
+  assert.equal(blockToggle(page), undefined, 'the template list block is hidden entirely')
+})
+
+test('a listing in flight for one session never answers the next session', async () => {
+  const backend = templatesFixture()
+  const harness = createHarness(backend)
+  // Each session gets its own workspace, so the page's state says which one won.
+  harness.handler((url, body) => {
+    if (url.includes('templates.list')) {
+      const id = typeof body.sessionId === 'string' ? body.sessionId : 'none'
+      return {
+        status: 200,
+        body: { ok: true, value: {
+          templates: backend.templates.templates,
+          workspace: { workspaceId: 'w-' + id, title: 'WS ' + id, path: 'D:/' + id, defaultTemplateId: null, defaultTemplateName: null },
+          storage: { available: true, backend: 'storageDomain', reason: null },
+        } },
+      }
+    }
+    return backendHandler(backend)(url, body)
+  })
+  const first = harness.templates.ensure('s1')
+  const second = harness.templates.ensure('s2')
+  await Promise.all([first, second])
+  assert.equal(harness.templates.snapshot().workspace.workspaceId, 'w-s2',
+    'the block must end up on the session it was asked for, not the one that happened to be in flight')
+})
+
+test('a write the host never answers releases the page instead of freezing it', async () => {
+  const previous = globalThis.__DSH_SESSION_SETTINGS_WRITE_TIMEOUT_MS__
+  globalThis.__DSH_SESSION_SETTINGS_WRITE_TIMEOUT_MS__ = 25
+  try {
+    const harness = createHarness(backendFixture(), { hang: ['values.set'], hangCount: 1 })
+    let rejected = null
+    await harness.service.setValue('demo.plugin', 'count', SESSION, 7).catch((error) => { rejected = error })
+    assert.ok(rejected !== null, 'a write the host never answers must fail loudly, not hang forever')
+    assert.equal(rejected.code, 'timeout')
+    // The queue is not stuck behind the dead write: the next one goes through.
+    await harness.service.setValue('demo.plugin', 'count', SESSION, 8)
+    const resolved = await harness.service.getResolved('demo.plugin', SESSION)
+    assert.equal(resolved.count, 8)
+  } finally {
+    if (previous === undefined) delete globalThis.__DSH_SESSION_SETTINGS_WRITE_TIMEOUT_MS__
+    else globalThis.__DSH_SESSION_SETTINGS_WRITE_TIMEOUT_MS__ = previous
+  }
+})
+
+/** Request bodies of one bridge method (templateCalls yields URLs). */
+const bodiesOf = (harness, method) => harness.calls
+  .filter((call) => call.url.includes('/' + method))
+  .map((call) => call.body)
+
+/** Open the template block: its row actions are not rendered while collapsed. */
+function openBlock(harness) {
+  const page = harness.render()
+  const toggle = blockToggle(page)
+  assert.ok(toggle !== undefined, 'the template block toggle exists')
+  toggle.props.onClick()
+  return harness.render()
+}
+
+test('the template block starts collapsed and shows the empty state only when opened', async () => {
+  const harness = createHarness(templatesFixture({ templates: [] }))
+  await harness.templates.ensure(SESSION)
+  const page = harness.render()
+  assert.ok(page.text.includes('工作区模板'), 'the strip is visible')
+  assert.ok(!page.text.includes('还没有模板'), 'the list body stays collapsed')
+  const opened = openBlock(harness)
+  assert.ok(opened.text.includes('还没有模板'), 'opening it shows the empty state')
+})
+
+test('save as template offers the workspace directory name and sends it', async () => {
+  const harness = createHarness(templatesFixture())
+  await harness.templates.ensure(SESSION)
+  harness.render().buttonExact('保存为模板').props.onClick()
+  const form = harness.render()
+  const field = form.find('input').find((node) => node.props.value === 'dsh-session-settings')
+  assert.ok(field !== undefined, 'the name is prefilled from the workspace path: ' + form.text.slice(0, 300))
+  form.buttonExact('保存').props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  const sent = bodiesOf(harness, 'templates.save')
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].sessionId, SESSION)
+  assert.equal(sent[0].name, 'dsh-session-settings')
+  assert.ok(harness.render().text.includes('已保存模板「dsh-session-settings」'), 'the block confirms the name it stored')
+})
+
+test('applying a template needs two clicks and then re-reads the session values', async () => {
+  const harness = createHarness(templatesFixture())
+  await harness.templates.ensure(SESSION)
+  await harness.service.refresh(SESSION)
+  const before = harness.calls.filter((call) => call.url.includes('values.get')).length
+  harness.render().buttonExact('应用模板…').props.onClick()
+  const picker = harness.render()
+  const row = picker.buttonExact('研究')
+  assert.ok(row !== undefined, 'the picker lists the template: ' + picker.text.slice(0, 300))
+  row.props.onClick()
+  assert.equal(bodiesOf(harness, 'templates.apply').length, 0, 'the first click only arms')
+  const armed = harness.render()
+  assert.ok(armed.text.includes('应用模板会整体替换本会话的设置'), armed.text.slice(0, 400))
+  const confirm = armed.buttonExact('确认应用「研究」？') ?? armed.buttonExact('确认应用？')
+  assert.ok(confirm !== undefined, armed.text.slice(0, 400))
+  confirm.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  assert.equal(bodiesOf(harness, 'templates.apply').length, 1)
+  assert.ok(harness.calls.filter((call) => call.url.includes('values.get')).length > before, 'the session values are re-read after an apply')
+})
+
+test('updating a template needs two clicks and says copied sessions are left alone', async () => {
+  const harness = createHarness(templatesFixture())
+  await harness.templates.ensure(SESSION)
+  openBlock(harness).buttonExact('更新').props.onClick()
+  assert.equal(bodiesOf(harness, 'templates.save').length, 0, 'the first click only arms')
+  const armed = harness.render()
+  assert.ok(armed.text.includes('更新只替换模板内容'), armed.text.slice(0, 400))
+  armed.buttonExact('确认更新？').props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  const sent = bodiesOf(harness, 'templates.save')
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].templateId, 'tpl-1')
+  assert.equal(sent[0].sessionId, SESSION)
+})
+
+test('deleting a template says how many workspace defaults it cleared', async () => {
+  const backend = templatesFixture({
+    workspace: { workspaceId: 'w1', title: '演示工作区', path: 'D:/work/dsh-session-settings', defaultTemplateId: 'tpl-1', defaultTemplateName: '研究' },
+  })
+  const harness = createHarness(backend)
+  await harness.templates.ensure(SESSION)
+  openBlock(harness).buttonExact('删除').props.onClick()
+  assert.equal(bodiesOf(harness, 'templates.remove').length, 0, 'the first click only arms')
+  const armed = harness.render()
+  assert.ok(armed.text.includes('删除不影响已经抄过它的会话'), armed.text.slice(0, 400))
+  armed.buttonExact('确认删除？').props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  assert.equal(bodiesOf(harness, 'templates.remove').length, 1)
+  assert.ok(harness.render().text.includes('并清除了 1 个工作区默认指针'), harness.render().text.slice(0, 400))
+})
+
+test('a name the host deduped is shown as the host stored it', async () => {
+  const harness = createHarness(templatesFixture())
+  await harness.templates.ensure(SESSION)
+  harness.render().buttonExact('保存为模板').props.onClick()
+  const form = harness.render()
+  const field = form.find('input').find((node) => node.props.value === 'dsh-session-settings')
+  field.props.onChange({ target: { value: '研究' } })
+  harness.render().buttonExact('保存').props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  assert.ok(harness.render().text.includes('重名，已保存为「研究 (2)」'), harness.render().text.slice(0, 400))
+})
+
+test('set default and clear default move the workspace pointer', async () => {
+  const harness = createHarness(templatesFixture())
+  await harness.templates.ensure(SESSION)
+  openBlock(harness).buttonExact('设为默认').props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  let sent = bodiesOf(harness, 'workspace.default.set')
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].templateId, 'tpl-1')
+  assert.ok(harness.render().text.includes('默认：研究'), harness.render().text.slice(0, 400))
+  const clear = harness.render().buttonExact('清除默认')
+  assert.ok(clear !== undefined, 'a default now exists, so it can be cleared')
+  clear.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  sent = bodiesOf(harness, 'workspace.default.set')
+  assert.equal(sent.length, 2)
+  assert.equal(sent[1].templateId, null)
+})
+
+test('a session outside any workspace shows 未识别工作区 and cannot set a workspace default', async () => {
+  const harness = createHarness(templatesFixture({ workspace: null }))
+  await harness.templates.ensure(SESSION)
+  const page = openBlock(harness)
+  assert.ok(page.text.includes('未识别工作区'), page.text.slice(0, 400))
+  const setDefault = page.buttonExact('设为默认')
+  assert.ok(setDefault !== undefined, 'the row still renders')
+  assert.equal(setDefault.props.disabled, true, 'no workspace, so the pointer cannot be moved')
+  assert.equal(page.buttonExact('清除默认'), undefined, 'and nothing can be cleared either')
+})
+
+test('the sessionTemplates service mirrors the bridge methods and notifies after a mutation', async () => {
+  const harness = createHarness(templatesFixture())
+  await harness.templates.ensure(SESSION)
+  for (const method of ['subscribe', 'save', 'remove', 'apply', 'setDefault', 'snapshot', 'ensure', 'refresh']) {
+    assert.equal(typeof harness.templates[method], 'function', method + ' must exist')
+  }
+  let events = 0
+  const off = harness.templates.subscribe(() => { events += 1 })
+  await harness.templates.save({ sessionId: SESSION, name: '另一个' })
+  assert.ok(events > 0, 'a mutation notifies subscribers')
+  off()
+})
+
+test('rename sends the template id and the new name, never a session id', async () => {
+  const harness = createHarness(templatesFixture())
+  await harness.templates.ensure(SESSION)
+  await harness.templates.save({ templateId: 'tpl-1', name: '改过的名字' })
+  const sent = bodiesOf(harness, 'templates.save')
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].templateId, 'tpl-1')
+  assert.equal(sent[0].name, '改过的名字')
+  assert.equal(sent[0].sessionId, undefined, 'a rename must not carry a session')
+})
+
+test('a failed template action reports inside the block and leaves the page writable', async () => {
+  const backend = templatesFixture()
+  const harness = createHarness(backend)
+  await harness.templates.ensure(SESSION)
+  await harness.service.refresh(SESSION)
+  harness.handler((url, body) => url.includes('templates.save')
+    ? { status: 500, body: { ok: false, error: { code: 'internal', message: 'boom' } } }
+    : backendHandler(backend)(url, body))
+  harness.render().buttonExact('保存为模板').props.onClick()
+  harness.render().buttonExact('保存').props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  const after = harness.render()
+  assert.ok(after.text.includes('宿主内部错误'), after.text.slice(0, 400))
+  assert.ok(!/只读|Read-only/.test(after.text), 'a failed template action never turns the page read-only')
+  assert.equal(after.find('input', (props) => props.type === 'checkbox')[0].props.disabled, false, 'the session controls stay editable')
+})
+
+test('a template read that fails outright says why instead of vanishing', async () => {
+  const backend = templatesFixture()
+  const harness = createHarness(backend)
+  harness.handler((url, body) => url.includes('templates.list')
+    ? { status: 500, body: { ok: false, error: { code: 'internal', message: 'boom' } } }
+    : backendHandler(backend)(url, body))
+  await harness.templates.ensure(SESSION)
+  const page = harness.render()
+  assert.ok(/模板(不可用|存储不可用)/.test(page.text), page.text.slice(0, 400))
+  assert.ok(page.text.includes('宿主内部错误'), 'the reason is spelled out: ' + page.text.slice(0, 400))
+})
+

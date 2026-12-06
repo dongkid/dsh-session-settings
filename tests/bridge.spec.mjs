@@ -83,20 +83,24 @@ function makeBridge(options = {}) {
     trustedHosts: options.trustedHosts ?? (() => []),
     listener: options.listener ?? (() => ({})),
     onActivity: options.onActivity,
+    templates: options.templates,
   })
 }
 
 test('the dispatch table is exactly the protocol method table', () => {
   const document = readFileSync(new URL('../docs/protocol-v1.md', import.meta.url), 'utf8')
   const declared = [...document.matchAll(/^### 2\.\d+ (\S+)$/gm)].map(match => match[1])
-  assert.equal(declared.length, 5, 'protocol-v1.md must declare four v1 methods plus values.drop (v1.2)')
+  assert.equal(declared.length, 10, 'protocol-v1.md must declare four v1 methods, values.drop (v1.2), and the five v1.3 template methods')
   assert.deepEqual(declared, [...METHOD_NAMES])
   const bridge = makeBridge()
   assert.deepEqual(Object.keys(bridge.methods), [...METHOD_NAMES])
   assert.equal(API_PREFIX, '/session-settings/api')
   // The client half is built against the same document; keep the two in sync.
   const design = readFileSync(new URL('../docs/design-v1.md', import.meta.url), 'utf8')
-  for (const name of declared) assert.ok(design.includes(name), name + ' must also be described in design-v1.md')
+  const designV2 = readFileSync(new URL('../docs/design-v2-templates.md', import.meta.url), 'utf8')
+  for (const name of declared) {
+    assert.ok(design.includes(name) || designV2.includes(name), name + ' must be described in design-v1.md or design-v2-templates.md')
+  }
 })
 
 test('loopback detection follows the official rule', () => {
@@ -315,4 +319,26 @@ test('values.drop needs durable storage and needs a pluginId before an itemKey',
 
   const noSession = await call(bridge.handle, { url: API_PREFIX + '/values.drop', body: {} })
   assert.equal(noSession.status, 400)
+})
+
+test('workspace.default.set requires templateId instead of treating a missing one as clear', async () => {
+  const calls = []
+  const templates = {
+    status: () => ({ available: true, backend: 'storageDomain', reason: null }),
+    list: () => [],
+    workspaceOf: () => ({ workspaceId: 'w1', title: 'W', path: '/w', defaultTemplateId: 'tpl-1', defaultTemplateName: 'one' }),
+    setDefault: (workspaceId, templateId) => {
+      calls.push([workspaceId, templateId])
+      return Promise.resolve({ workspaceId, templateId })
+    },
+  }
+  const bridge = makeBridge({ templates })
+  // A missing field is a malformed request, never an instruction to clear:
+  // treating it as null silently wiped a workspace default pointer.
+  await assert.rejects(() => bridge.dispatch('workspace.default.set', { sessionId: 's1' }),
+    (error) => error.code === 'bad-request')
+  assert.deepEqual(calls, [], 'nothing may be written when the field is missing')
+  // An explicit null still clears, which is what the page sends.
+  await bridge.dispatch('workspace.default.set', { sessionId: 's1', templateId: null })
+  assert.deepEqual(calls, [['w1', null]])
 })
