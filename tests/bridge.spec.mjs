@@ -90,7 +90,7 @@ function makeBridge(options = {}) {
 test('the dispatch table is exactly the protocol method table', () => {
   const document = readFileSync(new URL('../docs/protocol-v1.md', import.meta.url), 'utf8')
   const declared = [...document.matchAll(/^### 2\.\d+ (\S+)$/gm)].map(match => match[1])
-  assert.equal(declared.length, 10, 'protocol-v1.md must declare four v1 methods, values.drop (v1.2), and the five v1.3 template methods')
+  assert.equal(declared.length, 11, 'protocol-v1.md must declare four v1 methods, values.drop (v1.2), the five v1.3 template methods, and workspaces.list (v1.4)')
   assert.deepEqual(declared, [...METHOD_NAMES])
   const bridge = makeBridge()
   assert.deepEqual(Object.keys(bridge.methods), [...METHOD_NAMES])
@@ -342,3 +342,55 @@ test('workspace.default.set requires templateId instead of treating a missing on
   await bridge.dispatch('workspace.default.set', { sessionId: 's1', templateId: null })
   assert.deepEqual(calls, [['w1', null]])
 })
+
+test('workspaces.list forwards the session and returns the subtree as-is', async () => {
+  const listing = {
+    workspace: { workspaceId: 'w1', title: 'W', path: '/w', defaultTemplateId: null, defaultTemplateName: null },
+    descendants: [{ workspaceId: 'w2', title: 'child', path: '/w/c', depth: 1, defaultTemplateId: null, defaultTemplateName: null }],
+    storage: { available: true, backend: 'storageDomain', reason: null },
+  }
+  const seen = []
+  const templates = {
+    status: () => ({ available: true, backend: 'storageDomain', reason: null }),
+    workspacesOf: (sessionId) => {
+      seen.push(sessionId)
+      return Promise.resolve(listing)
+    },
+  }
+  const bridge = makeBridge({ templates })
+  const value = await bridge.dispatch('workspaces.list', { sessionId: 's1' })
+  assert.deepEqual(seen, ['s1'])
+  assert.deepEqual(value, listing)
+  await assert.rejects(() => bridge.dispatch('workspaces.list', {}), (error) => error.code === 'bad-request')
+})
+
+test('workspace.default.set forwards workspaceIds and refuses to clear a subtree', async () => {
+  const calls = []
+  const templates = {
+    status: () => ({ available: true, backend: 'storageDomain', reason: null }),
+    workspaceOf: () => ({ workspaceId: 'w1', title: 'W', path: '/w', defaultTemplateId: 'tpl-1', defaultTemplateName: 'one' }),
+    setDefault: (workspaceId, templateId, extra) => {
+      calls.push([workspaceId, templateId, extra])
+      const extras = Array.isArray(extra) ? extra : []
+      return Promise.resolve({ workspaceId, templateId, updated: [workspaceId].concat(extras), failed: [] })
+    },
+  }
+  const bridge = makeBridge({ templates })
+  const value = await bridge.dispatch('workspace.default.set', { sessionId: 's1', templateId: 'tpl-1', workspaceIds: ['w2', 'w3'] })
+  assert.deepEqual(calls, [['w1', 'tpl-1', ['w2', 'w3']]])
+  assert.deepEqual(value.updated, ['w1', 'w2', 'w3'])
+  assert.deepEqual(value.failed, [])
+
+  // Clearing never cascades (protocol v1.4 2.10): one click must not wipe a subtree.
+  await assert.rejects(
+    () => bridge.dispatch('workspace.default.set', { sessionId: 's1', templateId: null, workspaceIds: ['w2'] }),
+    (error) => error.code === 'bad-request',
+  )
+  // The field must be an array when present.
+  await assert.rejects(
+    () => bridge.dispatch('workspace.default.set', { sessionId: 's1', templateId: 'tpl-1', workspaceIds: 'w2' }),
+    (error) => error.code === 'bad-request',
+  )
+  assert.equal(calls.length, 1, 'a refused request writes nothing')
+})
+

@@ -15,7 +15,7 @@ import {
   domainSpec,
   createTemplateStore,
 } from '../lib/templates.js'
-import { apply } from '../lib/index.js'
+import { apply, folderPathOf, isInsideWorkspace } from '../lib/index.js'
 import { TABLE_NAME as SESSION_TABLE } from '../lib/store.js'
 
 const silentLogger = { info() {}, warn() {}, error() {} }
@@ -200,7 +200,9 @@ function createFakeHost(services, options = {}) {
 async function bootPlugin(options = {}) {
   const sessions = new Map()
   const registry = {
-    list: () => [{ id: 'workspace-1', title: 'Proj', path: 'D:\\proj' }],
+    list: () => (Array.isArray(options.workspaces)
+      ? options.workspaces
+      : [{ id: 'workspace-1', title: 'Proj', path: 'D:\\proj' }]),
   }
   const host = createFakeHost({
     sessionPersistence: { async list() { return [] } },
@@ -399,4 +401,99 @@ test('a session store that refuses to open does not break materialisation', asyn
     for (const listener of host.listeners.get('session/created') ?? []) listener(sessions.get('fresh'))
   })
   await waitFor(() => settings.getItem('example.plugin', 'enabled', 'fresh') === true, 'the copy to land in memory')
+})
+
+/* ------------------------------------------- v1.4: the workspace subtree */
+
+/** A workspace tree the sidebar would also draw this way. */
+function subtreeRegistry() {
+  return [
+    { id: 'w-root', title: 'Root', path: 'D:\\proj' },
+    { id: 'w-a', title: 'a', path: 'D:\\proj\\a' },
+    { id: 'w-ab', title: 'ab', path: 'D:\\proj\\ab' },
+    { id: 'w-deep', title: 'deep', path: 'D:\\proj\\a\\deep' },
+    { id: 'w-out', title: 'out', path: 'D:\\elsewhere' },
+  ]
+}
+
+/** Which workspaces a template currently backs, sorted for a stable assertion. */
+function usedBy(templates, templateId) {
+  const row = templates.list().find(entry => entry.templateId === templateId)
+  return (row === undefined ? [] : row.usedByWorkspaces.slice()).sort()
+}
+
+test('the child list is the official tree rule over registered workspaces only', async () => {
+  const { templates, sessions } = await bootPlugin({ workspaces: subtreeRegistry() })
+  sessions.set('s1', { id: 's1', header: { id: 's1', cwd: 'D:\\proj' } })
+  const listing = templates.workspacesOf('s1')
+  assert.equal(listing.workspace.workspaceId, 'w-root')
+  // Ordered by normalised path, so a parent always precedes its descendants and
+  // depth tells the page how far to indent.
+  assert.deepEqual(listing.descendants.map(row => row.workspaceId), ['w-a', 'w-deep', 'w-ab'])
+  assert.deepEqual(listing.descendants.map(row => row.depth), [1, 2, 1])
+  assert.equal(listing.descendants.some(row => row.workspaceId === 'w-out'), false, 'only workspaces inside are offered')
+
+  // The two things that make this rule trustworthy:
+  // 1. the separator boundary - "a" must not swallow "ab";
+  assert.equal(isInsideWorkspace('D:\\proj\\a', 'D:\\proj\\ab'), false)
+  assert.equal(isInsideWorkspace('D:\\proj\\a', 'D:\\proj\\a\\deep'), true)
+  // 2. case sensitivity, the same rule as workspace identity and the sidebar tree.
+  assert.equal(isInsideWorkspace('d:\\proj', 'D:\\proj\\x'), false)
+  // Trailing separators and Windows backslashes normalise; nothing else does.
+  assert.equal(folderPathOf('D:\\proj\\a\\'), 'D:/proj/a')
+})
+
+test('a session outside any workspace gets no child list at all', async () => {
+  const { templates, sessions } = await bootPlugin({ workspaces: subtreeRegistry() })
+  sessions.set('s9', { id: 's9', header: { id: 's9', cwd: 'D:\\nowhere' } })
+  const listing = templates.workspacesOf('s9')
+  assert.equal(listing.workspace, null)
+  assert.deepEqual(listing.descendants, [])
+})
+
+test('a cascade writes one pointer per workspace and reports each result', async () => {
+  const { templates, sessions } = await bootPlugin({ workspaces: subtreeRegistry() })
+  sessions.set('s1', { id: 's1', header: { id: 's1', cwd: 'D:\\proj' } })
+  const template = await templates.save({ sessionId: 's1', name: 'base' })
+  const result = await templates.setDefault('w-root', template.templateId, ['w-a', 'w-deep'])
+  assert.deepEqual(result.updated, ['w-root', 'w-a', 'w-deep'])
+  assert.deepEqual(result.failed, [])
+  assert.deepEqual(usedBy(templates, template.templateId), ['w-a', 'w-deep', 'w-root'])
+})
+
+test('a cascade cannot reach outside its own workspace, and clearing never cascades', async () => {
+  const { templates, sessions } = await bootPlugin({ workspaces: subtreeRegistry() })
+  sessions.set('s1', { id: 's1', header: { id: 's1', cwd: 'D:\\proj' } })
+  const template = await templates.save({ sessionId: 's1', name: 'base' })
+
+  // A workspace that exists but is not below this one: refused, nothing written.
+  await assert.rejects(
+    () => templates.setDefault('w-root', template.templateId, ['w-out']),
+    (error) => error.code === 'bad-request',
+  )
+  assert.deepEqual(usedBy(templates, template.templateId), [], 'the refused call wrote nothing')
+
+  // A sibling that merely shares a prefix is not a child either.
+  await assert.rejects(
+    () => templates.setDefault('w-a', template.templateId, ['w-ab']),
+    (error) => error.code === 'bad-request',
+  )
+
+  // Clearing with a subtree is a bad request, never a mass deletion.
+  await templates.setDefault('w-root', template.templateId, ['w-a'])
+  await assert.rejects(
+    () => templates.setDefault('w-root', null, ['w-a']),
+    (error) => error.code === 'bad-request',
+  )
+  assert.deepEqual(usedBy(templates, template.templateId), ['w-a', 'w-root'], 'the refused clear wrote nothing, so both pointers survive')
+})
+
+test('an unknown template fails the whole cascade before anything is written', async () => {
+  const { templates, sessions } = await bootPlugin({ workspaces: subtreeRegistry() })
+  sessions.set('s1', { id: 's1', header: { id: 's1', cwd: 'D:\\proj' } })
+  await assert.rejects(
+    () => templates.setDefault('w-root', 'tpl-missing', ['w-a']),
+    (error) => error.code === 'bad-request',
+  )
+  assert.deepEqual(usedBy(templates, 'tpl-missing'), [])
 })

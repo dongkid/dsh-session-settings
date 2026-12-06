@@ -4,6 +4,7 @@
 > 修订：v1.1（2026-10-13，Lead）—— §1 的状态码按「方法实际所需能力」判定，不是能力集合一刀切（见 §1 的能力表）。触发原因：reviewer-1 指出 sessionPersistence 缺失时的字面不一致。
 > 修订：v1.2（2026-12-02）—— **只增不改**：新增方法 §2.5 `values.drop`，以及 values.* 响应里新增字段 `unregistered`。v1 的四个方法与原有字段一字未动，旧客户端与旧宿主仍可互操作。
 > 修订：v1.3（2026-12-05）—— **只增不改**：新增 §2.6–§2.10 五个方法（工作区模板层）、第二个宿主服务 `ctx.sessionTemplates`、第二个存储域 `session_templates`。v1/v1.2 的五个方法、字段与存储记录一字未动。
+> 修订：v1.4（2026-12-06）—— **只增不改**：新增 §2.11 `workspaces.list`（只读：这个会话的工作区，以及它下面所有**已注册**工作区）；§2.10 增加**可选**字段 `workspaceIds` 与响应字段 `updated` / `failed`（satisfied by「一次把默认铺到子工作区」）。§2.10 原有字段与语义、v1–v1.3 的所有方法、存储记录**一字未动**；不传 `workspaceIds` 的旧客户端行为完全相同。
 
 ## 1. 传输
 
@@ -159,12 +160,57 @@
 
 ### 2.10 workspace.default.set
 
-    请求  { sessionId: string, templateId: string | null }
-    响应  { workspace: WorkspaceTemplateInfo }
+    请求  { sessionId: string, templateId: string | null, workspaceIds?: string[] }
+    响应  { workspace: WorkspaceTemplateInfo, updated: string[], failed: FailedTarget[] }
+
+    FailedTarget { workspaceId: string, code: string, message: string }
 
     把该会话所属工作区的默认模板指针指向 templateId；null = 清除指针（该工作区回到「没有
     默认模板」= v1 行为）。工作区由宿主按会话 cwd 解析，调用方不传路径。
     会话不属于任何工作区时 400 bad-request。
+
+    v1.4 追加（全部可选，缺省时行为与 v1.3 完全相同）：
+
+    - `workspaceIds`：同一个指针**同时**写给这些工作区。每一项都必须是**已注册**工作区，
+      且路径落在本会话工作区之内（否则 400 bad-request）——调用方不能借这条接口改动它没有
+      被列举过的工作区。本会话自己的工作区出现在列表里会被忽略（它总会被写）。
+    - 写入**逐条进行**，存储层没有跨记录的原子性，因此响应如实给出 `updated` 与 `failed`：
+      半途失败不会回滚，也不会被伪装成整体成功。
+    - `templateId` 为 null 时**禁止**携带非空 `workspaceIds`（400）：清除永不级联，一次只能
+      清一个工作区，避免一次点击抹掉整棵子树的默认。
+    - `templateId` 指向不存在的模板时，整次调用 400，任何工作区都不会被写。
+    - `workspaceIds` 里不需要包含本会话自己的工作区，传了也无害。
+
+### 2.11 workspaces.list
+
+    请求  { sessionId: string }
+    响应  { workspace: WorkspaceTemplateInfo | null,
+            descendants: WorkspaceEntry[],
+            storage: { available, backend, reason } }
+
+    WorkspaceEntry {
+      workspaceId: string
+      title: string
+      path: string
+      depth: number                         // 1 = 直接下级；每多一层已注册的中间工作区 +1
+      defaultTemplateId: string | null
+      defaultTemplateName: string | null
+    }
+
+    该会话所属工作区，以及它下面**所有已注册工作区**（递归全部后代）。页面靠它决定「设为默认」
+    时是否要多问一句，以及把哪些工作区列出来。
+
+    判定规则与官方「分组方式 → 按工作区树」逐字一致（@deepseek-ai/dsh-client-ui-workspace
+    src/client/tree.ts:645-670）：只比**已注册工作区**的路径；Windows 盘符/UNC 路径统一分隔符、
+    去尾分隔符；包含判定必须带分隔符边界（`D:/a` 不是 `D:/ab` 的父）；**大小写敏感**
+    （与工作区身份同一口径）；中间未注册的目录不占层级。
+
+    这条方法**从不读文件系统**：没有被注册成工作区的子目录永远不会出现在 descendants 里，
+    它也没有地方存默认模板。这与官方树的取舍完全相同（其 README：「It does not scan for
+    projects」）。
+
+    descendants 按规范化路径升序，因此父一定排在自己的后代之前，可直接按 `depth` 缩进渲染。
+    会话不属于任何工作区时 workspace 为 null、descendants 为空（不是错误）。
 
 ## 3. 宿主进程内服务 API（ctx.sessionSettings，宿主半）
 
@@ -194,13 +240,19 @@
     save({ sessionId?, templateId?, name? }): Promise<TemplateRecord>
     remove(templateId): Promise<{ removed, clearedDefaults }>
     apply(templateId, sessionId): Promise<{ templateId, name, sessionId, itemCount }>
-    setDefault(workspaceId, templateId | null): Promise<{ workspaceId, templateId }>
+    workspacesOf(sessionId): { workspace, descendants, storage }                    // v1.4
+    setDefault(workspaceId, templateId | null, extraWorkspaceIds?): Promise<{ workspaceId, templateId, updated, failed }>
 
 ## 4. 浏览器进程内服务 API（ctx.sessionSettings，客户端半）
 
     registerRenderer(pluginId, itemKey, Component): () => void
     getResolved(pluginId, sessionId): Promise<Record<string, unknown>>
     subscribe(listener): () => void
+
+v1.3 起浏览器侧另有第二个服务 ctx.sessionTemplates（页面自用，不构成对第三方消费方的契约）：
+snapshot / subscribe / ensure / refresh / list / save / remove / apply / setDefault。
+v1.4 追加 ensureWorkspaces(sessionId)（读子树，可能为空）与 prepareDefault(sessionId, templateId)
+（只读：返回 { templateId, name, rows }，rows 非空时页面必须先让用户确认再写）。
 
 组件拿到的 props 不在本文件描述，**源码就是契约**：
 - 字段集合：`lib/client.js` 的 `ItemRow`，搜 `h(Renderer, {`（13 个字段，setValue/reset 已内部 catch）；

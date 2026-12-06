@@ -295,6 +295,20 @@ function backendHandler(backend) {
         for (const pluginId of Object.keys(row.values)) itemCount += Object.keys(row.values[pluginId]).length
         return { status: 200, body: { ok: true, value: { templateId: row.templateId, name: row.name, sessionId: body.sessionId, itemCount } } }
       }
+      // protocol v1.4: the workspaces below this one. Absent on an older host.
+      if (url.includes('workspaces.list') && templates.descendants !== undefined) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            value: {
+              workspace: templates.workspace,
+              descendants: templates.descendants,
+              storage: { available: templates.available, backend: 'storageDomain', reason: templates.reason },
+            },
+          },
+        }
+      }
       if (url.includes('workspace.default.set')) {
         const target = body.templateId === null || body.templateId === undefined
           ? null
@@ -303,7 +317,13 @@ function backendHandler(backend) {
           defaultTemplateId: target === null ? null : target.templateId,
           defaultTemplateName: target === null ? null : target.name,
         })
-        return { status: 200, body: { ok: true, value: { workspace: templates.workspace } } }
+        // One write per id, and a target may deliberately fail: the page has to
+        // report both halves instead of claiming a clean success.
+        const ids = Array.isArray(body.workspaceIds) ? body.workspaceIds : []
+        const failing = Array.isArray(templates.failTargets) ? templates.failTargets : []
+        const failed = ids.filter((id) => failing.includes(id)).map((id) => ({ workspaceId: id, code: 'internal', message: 'boom' }))
+        const updated = ['w1'].concat(ids.filter((id) => !failing.includes(id)))
+        return { status: 200, body: { ok: true, value: { workspace: templates.workspace, updated, failed } } }
       }
     }
     return { status: 404, body: { ok: false, error: { code: 'unknown-method', message: 'no route' } } }
@@ -1281,4 +1301,89 @@ test('a template read that fails outright says why instead of vanishing', async 
   assert.ok(/模板(不可用|存储不可用)/.test(page.text), page.text.slice(0, 400))
   assert.ok(page.text.includes('宿主内部错误'), 'the reason is spelled out: ' + page.text.slice(0, 400))
 })
+
+/* ---------------------------------------------------- v1.4: the subtree */
+
+/** A parent workspace with three registered workspaces below it. */
+function cascadeFixture(overrides = {}) {
+  return templatesFixture(Object.assign({
+    workspace: { workspaceId: 'w1', title: 'dsh-plugins', path: 'D:/projects/dsh-plugins', defaultTemplateId: null, defaultTemplateName: null },
+    descendants: [
+      { workspaceId: 'w2', title: 'dsh-session-settings', path: 'D:/projects/dsh-plugins/dsh-session-settings', depth: 1, defaultTemplateId: null, defaultTemplateName: null },
+      { workspaceId: 'w3', title: 'dsh-prompt-history', path: 'D:/projects/dsh-plugins/dsh-prompt-history', depth: 1, defaultTemplateId: 'tpl-old', defaultTemplateName: '旧方案' },
+      { workspaceId: 'w4', title: 'nested', path: 'D:/projects/dsh-plugins/dsh-session-settings/sub', depth: 2, defaultTemplateId: null, defaultTemplateName: null },
+    ],
+  }, overrides))
+}
+
+test('a parent workspace asks before the default reaches the workspaces below', async () => {
+  const harness = createHarness(cascadeFixture())
+  await harness.templates.ensure(SESSION)
+  openBlock(harness).buttonExact('设为默认').props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  assert.equal(bodiesOf(harness, 'workspace.default.set').length, 0, 'nothing is written before the second click')
+
+  const panel = harness.render()
+  assert.ok(panel.text.includes('这个工作区下面还有 3 个已注册工作区'), panel.text.slice(0, 700))
+  assert.ok(panel.text.includes('将覆盖：旧方案'), 'a row that already has another default says so')
+  const confirm = panel.buttonExact('将覆盖 3 个，确认？')
+  assert.ok(confirm !== undefined, 'the button names the count: ' + panel.text.slice(0, 700))
+  confirm.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  const sent = bodiesOf(harness, 'workspace.default.set')
+  assert.equal(sent.length, 1)
+  assert.deepEqual(sent[0].workspaceIds, ['w2', 'w3', 'w4'])
+  assert.ok(harness.render().text.includes('已把「研究」设为 3 个工作区的默认模板'), harness.render().text.slice(0, 700))
+})
+
+test('unchecking a row leaves that workspace alone', async () => {
+  const harness = createHarness(cascadeFixture())
+  await harness.templates.ensure(SESSION)
+  openBlock(harness).buttonExact('设为默认').props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  const panel = harness.render()
+  const rows = panel.find('button').filter((node) => panel.textOf(node).trim().startsWith('☑'))
+  assert.equal(rows.length, 3, 'every row starts checked')
+  rows[0].props.onClick()
+  const after = harness.render()
+  const confirm = after.buttonExact('将覆盖 2 个，确认？')
+  assert.ok(confirm !== undefined, after.text.slice(0, 700))
+  confirm.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  const sent = bodiesOf(harness, 'workspace.default.set')
+  assert.equal(sent.length, 1)
+  assert.deepEqual(sent[0].workspaceIds, ['w3', 'w4'])
+})
+
+test('with nothing below, one click still sets the default immediately', async () => {
+  const harness = createHarness(templatesFixture({ descendants: [] }))
+  await harness.templates.ensure(SESSION)
+  openBlock(harness).buttonExact('设为默认').props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  const sent = bodiesOf(harness, 'workspace.default.set')
+  assert.equal(sent.length, 1, 'no list, no second click')
+  assert.equal(sent[0].workspaceIds, undefined)
+})
+
+test('the clear button says it will not reach the workspaces below', async () => {
+  const harness = createHarness(cascadeFixture({
+    workspace: { workspaceId: 'w1', title: 'dsh-plugins', path: 'D:/projects/dsh-plugins', defaultTemplateId: 'tpl-1', defaultTemplateName: '研究' },
+  }))
+  await harness.templates.ensure(SESSION)
+  openBlock(harness)
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  const page = harness.render()
+  assert.ok(page.text.includes('清除只影响当前工作区'), page.text.slice(0, 800))
+})
+
+test('a cascade that half fails reports both halves instead of claiming success', async () => {
+  const harness = createHarness(cascadeFixture({ failTargets: ['w3'] }))
+  await harness.templates.ensure(SESSION)
+  openBlock(harness).buttonExact('设为默认').props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  harness.render().buttonExact('将覆盖 3 个，确认？').props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  assert.ok(harness.render().text.includes('已更新 2 个，1 个失败'), harness.render().text.slice(0, 800))
+})
+
 
