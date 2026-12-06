@@ -1326,8 +1326,10 @@ test('a parent workspace asks before the default reaches the workspaces below', 
   const panel = harness.render()
   assert.ok(panel.text.includes('这个工作区下面还有 3 个已注册工作区'), panel.text.slice(0, 700))
   assert.ok(panel.text.includes('将覆盖：旧方案'), 'a row that already has another default says so')
-  const confirm = panel.buttonExact('将覆盖 3 个，确认？')
-  assert.ok(confirm !== undefined, 'the button names the count: ' + panel.text.slice(0, 700))
+  // Only w3 has a default to replace; the other two rows are "no default", so
+  // the warning must name 1, not the 3 ticked rows.
+  const confirm = panel.buttonExact('将覆盖 1 个，确认？')
+  assert.ok(confirm !== undefined, 'the button names how many defaults it replaces: ' + panel.text.slice(0, 700))
   confirm.props.onClick()
   await new Promise((resolve) => setTimeout(resolve, 80))
   const sent = bodiesOf(harness, 'workspace.default.set')
@@ -1346,7 +1348,7 @@ test('unchecking a row leaves that workspace alone', async () => {
   assert.equal(rows.length, 3, 'every row starts checked')
   rows[0].props.onClick()
   const after = harness.render()
-  const confirm = after.buttonExact('将覆盖 2 个，确认？')
+  const confirm = after.buttonExact('将覆盖 1 个，确认？')
   assert.ok(confirm !== undefined, after.text.slice(0, 700))
   confirm.props.onClick()
   await new Promise((resolve) => setTimeout(resolve, 80))
@@ -1381,9 +1383,70 @@ test('a cascade that half fails reports both halves instead of claiming success'
   await harness.templates.ensure(SESSION)
   openBlock(harness).buttonExact('设为默认').props.onClick()
   await new Promise((resolve) => setTimeout(resolve, 60))
-  harness.render().buttonExact('将覆盖 3 个，确认？').props.onClick()
+  harness.render().buttonExact('将覆盖 1 个，确认？').props.onClick()
   await new Promise((resolve) => setTimeout(resolve, 100))
-  assert.ok(harness.render().text.includes('已更新 2 个，1 个失败'), harness.render().text.slice(0, 800))
+  // The failed entry names the workspace; the count is computed from updated[]
+  // minus the caller's own row (which succeeded here).
+  assert.ok(harness.render().text.includes('已更新 2 个；1 个失败（dsh-prompt-history）'), harness.render().text.slice(0, 800))
 })
+
+test('a subtree read in flight for one session never answers another', async () => {
+  const harness = createHarness(cascadeFixture())
+  await harness.templates.ensure(SESSION)
+  // Both asks happen before either answer lands: the second must NOT be served
+  // by the first one's promise, or this session would be offered the other
+  // session's list of workspaces.
+  const first = harness.templates.ensureWorkspaces('s1')
+  const second = harness.templates.ensureWorkspaces('s2')
+  await Promise.all([first, second])
+  const asked = harness.calls.filter((call) => call.url.includes('workspaces.list')).map((call) => call.body.sessionId)
+  assert.deepEqual(asked, ['s1', 's2'], 'each session reads its own subtree')
+})
+
+test('an older host says it cannot list sub-workspaces, without claiming a write', async () => {
+  // No "descendants" in the fixture, so the host answers unknown-method.
+  const harness = createHarness(templatesFixture())
+  await harness.templates.ensure(SESSION)
+  openBlock(harness)
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  const page = harness.render()
+  assert.ok(page.text.includes('这个宿主不提供子工作区列表'), page.text.slice(0, 700))
+  assert.ok(!page.text.includes('只设置当前工作区'), 'nothing was written, so nothing may claim a write: ' + page.text.slice(0, 700))
+  assert.equal(bodiesOf(harness, 'workspace.default.set').length, 0)
+})
+
+test('the browser sessionTemplates service forwards the v1.4 members', async () => {
+  const harness = createHarness(templatesFixture({ descendants: [] }))
+  assert.equal(typeof harness.templates.ensureWorkspaces, 'function', 'ensureWorkspaces must be on the service')
+  assert.equal(typeof harness.templates.prepareDefault, 'function', 'prepareDefault must be on the service')
+  await harness.templates.ensure(SESSION)
+  await harness.templates.setDefault(SESSION, 'tpl-1', ['w2'])
+  const sent = bodiesOf(harness, 'workspace.default.set')
+  assert.equal(sent.length, 1)
+  assert.deepEqual(sent[0].workspaceIds, ['w2'], 'the third argument must reach the wire')
+})
+
+test('a read the host never answers does not block the writes behind it', async () => {
+  const previous = globalThis.__DSH_SESSION_SETTINGS_WRITE_TIMEOUT_MS__
+  globalThis.__DSH_SESSION_SETTINGS_WRITE_TIMEOUT_MS__ = 25
+  try {
+    const harness = createHarness(backendFixture(), { hang: ['values.get'], hangCount: 1 })
+    // Queued first, and never answered: without a deadline it would own the
+    // queue forever and the write below would silently never be sent.
+    const stuck = harness.service.refresh(SESSION).catch((error) => error)
+    const written = harness.service.setValue('demo.plugin', 'count', SESSION, 42)
+    const outcome = await Promise.race([
+      written.then(() => 'written', () => 'failed'),
+      new Promise((resolve) => setTimeout(() => resolve('blocked'), 3000)),
+    ])
+    await stuck
+    assert.equal(outcome, 'written', 'the write must go through despite the dead read')
+    assert.equal(bodiesOf(harness, 'values.set').length, 1)
+  } finally {
+    if (previous === undefined) delete globalThis.__DSH_SESSION_SETTINGS_WRITE_TIMEOUT_MS__
+    else globalThis.__DSH_SESSION_SETTINGS_WRITE_TIMEOUT_MS__ = previous
+  }
+})
+
 
 

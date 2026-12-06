@@ -497,3 +497,38 @@ test('an unknown template fails the whole cascade before anything is written', a
   )
   assert.deepEqual(usedBy(templates, 'tpl-missing'), [])
 })
+
+test('a sibling directory is never interleaved into another workspace subtree', async () => {
+  const { templates, sessions } = await bootPlugin({
+    workspaces: [
+      { id: 'w-root', title: 'Root', path: 'D:\\proj' },
+      { id: 'w-a', title: 'a', path: 'D:\\proj\\a' },
+      { id: 'w-old', title: 'a-old', path: 'D:\\proj\\a-old' },
+      { id: 'w-deep', title: 'deep', path: 'D:\\proj\\a\\deep' },
+    ],
+  })
+  sessions.set('s1', { id: 's1', header: { id: 's1', cwd: 'D:\\proj' } })
+  const rows = templates.workspacesOf('s1').descendants
+  // Plain string order puts "a-old" before "a/deep" ('-' sorts below '/'), which
+  // then indents the grandchild under the wrong parent. Segment order keeps a
+  // workspace directly after the directory it lives in.
+  assert.deepEqual(rows.map(row => row.workspaceId), ['w-a', 'w-deep', 'w-old'])
+  assert.deepEqual(rows.map(row => row.depth), [1, 2, 1])
+})
+
+test('a session whose cwd is spelled differently still finds its workspace', async () => {
+  const { templates, sessions } = await bootPlugin({ workspaces: subtreeRegistry() })
+  // DSH canonicalises with realpath (which keeps the caller's case) and that call
+  // is asynchronous, so the mapping normalises instead of comparing literally:
+  // a trailing separator, the other slash direction, or a drive-letter case used
+  // to drop the whole template layer to "unknown workspace" for such a session.
+  for (const cwd of ['D:\\proj\\', 'D:/proj', 'd:\\proj']) {
+    sessions.set('sv', { id: 'sv', header: { id: 'sv', cwd } })
+    const listing = templates.workspacesOf('sv')
+    assert.equal(listing.workspace === null ? null : listing.workspace.workspaceId, 'w-root', cwd + ' must resolve to its workspace')
+  }
+  // A genuinely different directory still resolves to nothing.
+  sessions.set('sx', { id: 'sx', header: { id: 'sx', cwd: 'D:\\proj-other' } })
+  assert.equal(templates.workspacesOf('sx').workspace, null)
+})
+
